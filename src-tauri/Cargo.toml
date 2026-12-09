@@ -5,11 +5,6 @@ description = "MagpieAuth - Lightweight Local Password & 2FA Manager"
 authors = ["you"]
 edition = "2021"
 default-run = "magpieauth"
-autobins = false
-
-[[bin]]
-name = "magpieauth"
-path = "src/main.rs"
 
 [lib]
 name = "magpieauth_lib"
