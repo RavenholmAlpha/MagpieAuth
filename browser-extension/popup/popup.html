@@ -5,12 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MagpieAuth</title>
 
-  <!-- Google Fonts: Inter -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-
-  <!-- Styles -->
+  <!-- Styles (100% offline, no external font CDN requests) -->
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -42,15 +37,9 @@
         </svg>
       </div>
       <h2>MagpieAuth Offline</h2>
-      <p class="subtitle">The desktop app is not running</p>
+      <p class="subtitle">Please open the MagpieAuth desktop app first, then retry.</p>
       <div class="offline-actions">
-        <button id="btn-launch" class="btn btn-primary">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polygon points="5 3 19 12 5 21 5 3"/>
-          </svg>
-          Launch MagpieAuth
-        </button>
-        <button id="btn-retry" class="btn btn-ghost">
+        <button id="btn-retry" class="btn btn-primary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="23 4 23 10 17 10"/>
             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
@@ -78,6 +67,13 @@
       </div>
       <div id="pattern-lock-container">
         <canvas id="pattern-canvas" width="240" height="240"></canvas>
+      </div>
+      <div id="no-pattern-notice" class="no-pattern-notice" style="display: none;">
+        <p>Pattern lock is not configured on the desktop app yet.</p>
+        <p class="hint">Open MagpieAuth Desktop → Settings → Set / Change Pattern to unlock from the extension.</p>
+        <button id="btn-retry-locked" class="btn btn-ghost" style="margin-top: 12px; width: 100%; justify-content: center;">
+          Refresh Status
+        </button>
       </div>
       <p id="pattern-error" class="error-text" style="display: none;">
         Invalid pattern. Try again.

@@ -574,6 +574,35 @@ h2 {
   flex-shrink: 0;
 }
 
+.site-match-badge {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--succ-t);
+  background: var(--succ);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+
+.no-pattern-notice {
+  margin-top: 18px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--surf);
+  border: 1px solid var(--bord);
+  max-width: 260px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--prim);
+}
+
+.no-pattern-notice .hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--mut);
+}
+
 .vault-item-chevron {
   color: var(--mut-d);
   transition: transform var(--transition);
@@ -691,12 +720,93 @@ h2 {
   padding: 6px 0;
 }
 
+.totp-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.totp-main-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.totp-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.totp-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.totp-badge {
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--mut);
+  background: var(--glass-bg);
+  border: 1px solid var(--bord);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.totp-next-chip {
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 10px;
+  color: var(--prim);
+  background: var(--glass-bg-hover);
+  border: 1px solid var(--bord);
+  border-radius: 5px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.totp-next-chip:hover {
+  border-color: var(--acc-h);
+}
+
+.btn-hotp-next {
+  background: var(--glass-bg);
+  border: 1px solid var(--bord);
+  color: var(--prim);
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  transition: all var(--transition-fast);
+}
+
+.btn-hotp-next:hover {
+  background: var(--surf-h);
+  border-color: var(--acc-h);
+}
+
+.totp-error {
+  color: var(--dang-t);
+  font-size: 11px;
+}
+
 .totp-code {
   font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
   font-size: 20px;
   font-weight: 600;
-  letter-spacing: 3px;
+  letter-spacing: 2.5px;
   color: var(--prim);
+}
+
+.totp-code.compact {
+  font-size: 16px;
+  letter-spacing: 1.5px;
 }
 
 .totp-timer {

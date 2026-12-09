@@ -1,11 +1,12 @@
-import { useState, useRef, useEffect } from "react";
-import { motion } from "framer-motion";
+import { useState, useRef, useEffect, useCallback } from "react";
 
 interface PatternLockProps {
   onComplete: (pattern: number[]) => void;
   error?: string | null;
-  size?: number; // Size of the Grid container
-  gridSize?: number; // 3 for 3x3, 4 for 4x4. Default 4.
+  size?: number;
+  gridSize?: number;
+  disabled?: boolean;
+  resetKey?: number | string;
 }
 
 interface Point {
@@ -13,16 +14,101 @@ interface Point {
   y: number;
 }
 
-export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: PatternLockProps) {
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x;
+}
+
+/**
+ * Compute all collinear intermediate dot indices between `fromIndex` and `toIndex`
+ * on a gridSize x gridSize grid (e.g. 0->3 yields [1, 2], 0->15 yields [5, 10]).
+ * Exact integer math ensures 100% consistency with the Chrome extension.
+ */
+function getIntermediateIndices(fromIndex: number, toIndex: number, gridSize: number): number[] {
+  const c1 = fromIndex % gridSize;
+  const r1 = Math.floor(fromIndex / gridSize);
+  const c2 = toIndex % gridSize;
+  const r2 = Math.floor(toIndex / gridSize);
+
+  const dc = c2 - c1;
+  const dr = r2 - r1;
+  const steps = gcd(dc, dr);
+  if (steps <= 1) return [];
+
+  const stepC = dc / steps;
+  const stepR = dr / steps;
+  const intermediates: number[] = [];
+  for (let s = 1; s < steps; s++) {
+    const col = c1 + stepC * s;
+    const row = r1 + stepR * s;
+    intermediates.push(row * gridSize + col);
+  }
+  return intermediates;
+}
+
+export function PatternLock({
+  onComplete,
+  error,
+  size = 280,
+  gridSize = 4,
+  disabled = false,
+  resetKey,
+}: PatternLockProps) {
   const [path, setPath] = useState<number[]>([]);
   const [isDrawing, setIsDrawing] = useState(false);
   const [currentPos, setCurrentPos] = useState<Point | null>(null);
   const [points, setPoints] = useState<Point[]>([]);
-  
+
   const containerRef = useRef<HTMLDivElement>(null);
+  const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pathRef = useRef<number[]>([]);
+  const isDrawingRef = useRef(false);
+
+  useEffect(() => {
+    pathRef.current = path;
+  }, [path]);
+
+  useEffect(() => {
+    isDrawingRef.current = isDrawing;
+  }, [isDrawing]);
+
+  const clearPendingReset = () => {
+    if (clearTimerRef.current) {
+      clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = null;
+    }
+  };
+
+  // Immediately clear drawn trail whenever parent bumps resetKey (e.g. step transition)
+  useEffect(() => {
+    clearPendingReset();
+    setPath([]);
+    pathRef.current = [];
+    setIsDrawing(false);
+    isDrawingRef.current = false;
+    setCurrentPos(null);
+  }, [resetKey]);
+
+  // Auto-clear trail shortly after error state
+  useEffect(() => {
+    if (error && !isDrawingRef.current && pathRef.current.length > 0) {
+      clearPendingReset();
+      clearTimerRef.current = setTimeout(() => {
+        setPath([]);
+        pathRef.current = [];
+      }, 650);
+    }
+    return () => clearPendingReset();
+  }, [error]);
 
   const numPoints = gridSize * gridSize;
-  const padding = size * 0.15; // padding around grid inside container
+  const padding = size * 0.15;
   const usableSize = size - padding * 2;
   const step = usableSize / (gridSize - 1);
 
@@ -45,7 +131,6 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
     const x = clientX - rect.left;
     const y = clientY - rect.top;
 
-    // Hit radius tolerance
     const hitRadius = step * 0.4;
 
     for (let i = 0; i < points.length; i++) {
@@ -59,17 +144,6 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
     return -1;
   };
 
-  const startDrawing = (clientX: number, clientY: number) => {
-    setIsDrawing(true);
-    const index = getTouchedPointIndex(clientX, clientY);
-    if (index !== -1) {
-      setPath([index]);
-    } else {
-      setPath([]);
-    }
-    updateCurrentPos(clientX, clientY);
-  };
-
   const updateCurrentPos = (clientX: number, clientY: number) => {
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
@@ -79,8 +153,24 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
     });
   };
 
+  const startDrawing = (clientX: number, clientY: number) => {
+    if (disabled) return;
+    clearPendingReset();
+    setIsDrawing(true);
+    isDrawingRef.current = true;
+    const index = getTouchedPointIndex(clientX, clientY);
+    if (index !== -1) {
+      setPath([index]);
+      pathRef.current = [index];
+    } else {
+      setPath([]);
+      pathRef.current = [];
+    }
+    updateCurrentPos(clientX, clientY);
+  };
+
   const moveDrawing = (clientX: number, clientY: number) => {
-    if (!isDrawing) return;
+    if (!isDrawingRef.current || disabled) return;
 
     updateCurrentPos(clientX, clientY);
 
@@ -89,58 +179,41 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
       setPath((prev) => {
         if (prev.length === 0) return [index];
         const lastIndex = prev[prev.length - 1];
-        if (lastIndex === index) return prev; // Already on this point
-        if (prev.includes(index)) return prev; // Cannot revisit a point
+        if (lastIndex === index || prev.includes(index)) return prev;
 
-        // Optional: calculate intermediate points if skipped (not strictly required, but nice-to-have)
-        // For simplicity in a 4x4, we allow any unvisited straight line hop without filling the intermediate dots automatically unless required.
-        // E.g. 0 to 2 passes through 1, if 1 isn't selected, select 1 first. Let's do a basic midpoint check.
-        
-        const lastPos = points[lastIndex];
-        const currPos = points[index];
-        
-        // Midpoint check only works purely if they are directly in line.
-        let intermediate = -1;
-        
-        const c1 = lastIndex % gridSize;
-        const r1 = Math.floor(lastIndex / gridSize);
-        const c2 = index % gridSize;
-        const r2 = Math.floor(index / gridSize);
-
-        if (Math.abs(c1 - c2) === 2 && r1 === r2) {
-            intermediate = lastIndex + (c2 > c1 ? 1 : -1); 
-        } else if (Math.abs(r1 - r2) === 2 && c1 === c2) {
-            intermediate = lastIndex + (r2 > r1 ? gridSize : -gridSize);
-        } else if (Math.abs(c1 - c2) === 2 && Math.abs(r1 - r2) === 2) {
-            intermediate = lastIndex + (r2 > r1 ? gridSize : -gridSize) + (c2 > c1 ? 1 : -1);
-        } else if (gridSize === 4 && Math.abs(c1 - c2) === 3 && r1 === r2) {
-            // Special case for 4x4 full row hop (not full midpoint, but usually handled by checking line intersection)
-            // Just preventing skips is complex for all 4x4 diagonals, so we'll just check if the point itself is new.
-        }
-
+        const intermediates = getIntermediateIndices(lastIndex, index, gridSize);
         const newPath = [...prev];
-        if (intermediate !== -1 && !newPath.includes(intermediate)) {
-            newPath.push(intermediate);
+        for (const mid of intermediates) {
+          if (!newPath.includes(mid)) {
+            newPath.push(mid);
+          }
         }
-
         newPath.push(index);
+        pathRef.current = newPath;
         return newPath;
       });
     }
   };
 
-  const stopDrawing = () => {
-    if (!isDrawing) return;
+  const stopDrawing = useCallback(() => {
+    if (!isDrawingRef.current) return;
     setIsDrawing(false);
+    isDrawingRef.current = false;
     setCurrentPos(null);
-    if (path.length > 0) {
-      onComplete(path);
-    }
-    // We keep the path visible for a short duration, but caller should clear it or we reset.
-    // For now we will leave it, standard pattern locks reset on the next touch.
-  };
 
-  // Listen for global mouse up to stop reliably
+    const completedPath = [...pathRef.current];
+    if (completedPath.length > 0) {
+      onComplete(completedPath);
+      clearPendingReset();
+      clearTimerRef.current = setTimeout(() => {
+        if (!isDrawingRef.current) {
+          setPath([]);
+          pathRef.current = [];
+        }
+      }, 650);
+    }
+  }, [onComplete]);
+
   useEffect(() => {
     const handleMouseUp = () => stopDrawing();
     window.addEventListener("mouseup", handleMouseUp);
@@ -149,11 +222,10 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
       window.removeEventListener("mouseup", handleMouseUp);
       window.removeEventListener("touchend", handleMouseUp);
     };
-  }, [isDrawing, path]);
+  }, [stopDrawing]);
 
-  // Touch handlers
   const onTouchStart = (e: React.TouchEvent) => {
-    e.preventDefault(); // Prevent scrolling while swiping
+    e.preventDefault();
     startDrawing(e.touches[0].clientX, e.touches[0].clientY);
   };
   const onTouchMove = (e: React.TouchEvent) => {
@@ -169,9 +241,11 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
 
   return (
     <div className="flex flex-col items-center">
-      <div 
+      <div
         ref={containerRef}
-        className="relative select-none touch-none rounded-xl"
+        className={`relative select-none touch-none rounded-xl transition-opacity ${
+          disabled ? "opacity-50 pointer-events-none" : "cursor-pointer"
+        }`}
         style={{ width: size, height: size }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
@@ -180,13 +254,13 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
         onContextMenu={(e) => e.preventDefault()}
         onDragStart={(e) => e.preventDefault()}
       >
-        {/* Draw SVG connections */}
+        {/* SVG connections */}
         <svg className="absolute inset-0 pointer-events-none" width={size} height={size}>
           {path.length > 0 && (
             <polyline
-              points={path.map(i => `${points[i]?.x},${points[i]?.y}`).join(' ')}
+              points={path.map((i) => `${points[i]?.x},${points[i]?.y}`).join(" ")}
               fill="none"
-              stroke={error ? "var(--color-danger)" : "var(--color-pattern-stroke)"}
+              stroke={error ? "var(--color-danger-text)" : "var(--color-pattern-stroke)"}
               strokeWidth="4"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -205,29 +279,29 @@ export function PatternLock({ onComplete, error, size = 280, gridSize = 4 }: Pat
           )}
         </svg>
 
-        {/* Draw Interaction Dots */}
+        {/* Interaction Dots */}
         {points.map((p, i) => {
           const isActive = path.includes(i);
           return (
             <div
               key={i}
-              className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 pointer-events-none opacity-80 ${
-                isActive 
-                    ? error 
-                        ? "bg-danger shadow-[0_0_15px_var(--color-danger)] scale-125" 
-                        : "bg-primary shadow-[0_0_15px_var(--color-pattern-glow)] scale-125"
-                    : "bg-primary/20"
+              className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 pointer-events-none ${
+                isActive
+                  ? error
+                    ? "bg-danger-text shadow-[0_0_15px_var(--color-danger-text)] scale-125"
+                    : "bg-primary shadow-[0_0_15px_var(--color-pattern-glow)] scale-125"
+                  : "bg-primary/25 border border-primary/15"
               }`}
               style={{
                 left: p.x,
                 top: p.y,
-                width: size * 0.05,
-                height: size * 0.05,
+                width: size * 0.055,
+                height: size * 0.055,
               }}
             >
-                {isActive && (
-                    <div className={`absolute inset-0 rounded-full scale-50 opacity-100 ${error ? 'bg-danger-text' : 'bg-background'}`}></div>
-                )}
+              {isActive && (
+                <div className="absolute inset-0 rounded-full scale-50 bg-background opacity-95" />
+              )}
             </div>
           );
         })}

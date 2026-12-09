@@ -4,10 +4,10 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::crypto;
+use crate::{crypto, totp};
 
 /// Represents a custom account label
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,7 +133,8 @@ pub struct ItemPayload {
     pub label_id: Option<String>,
 }
 
-/// Get the database file path
+/// Get the database file path (legacy desktop helper)
+#[allow(dead_code)]
 pub fn get_db_path() -> PathBuf {
     let app_data = dirs::data_dir().expect("Failed to resolve app data directory");
     let magpie_dir = app_data.join("MagpieAuth");
@@ -141,9 +142,10 @@ pub fn get_db_path() -> PathBuf {
     magpie_dir.join("vault.db")
 }
 
-/// Initialize the database, creating tables if they don't exist
-pub fn init_db() -> Result<Connection, rusqlite::Error> {
-    let db_path = get_db_path();
+/// Initialize the database inside a resolved cross-platform data directory
+pub fn init_db_at(data_dir: &Path) -> Result<Connection, rusqlite::Error> {
+    let _ = std::fs::create_dir_all(data_dir);
+    let db_path = data_dir.join("vault.db");
     let conn = Connection::open(&db_path)?;
 
     conn.execute_batch(
@@ -245,6 +247,7 @@ pub fn insert_item(
     let now = chrono::Utc::now().timestamp_millis();
 
     let encrypted_password = encrypt_secret_for_insert(&payload.password, imk, id.as_bytes())?;
+    validate_totp_field(&payload.totp_secret)?;
     let encrypted_totp_secret =
         encrypt_secret_for_insert(&payload.totp_secret, imk, id.as_bytes())?;
 
@@ -277,6 +280,7 @@ pub fn update_item(
 
     let encrypted_password =
         resolve_secret_update(&payload.password, existing_password, imk, id.as_bytes())?;
+    validate_totp_field(&payload.totp_secret)?;
     let encrypted_totp_secret =
         resolve_secret_update(&payload.totp_secret, existing_totp, imk, id.as_bytes())?;
 
@@ -317,6 +321,80 @@ fn resolve_secret_update(
             .map(Some)
             .map_err(|e| e.to_string()),
     }
+}
+
+fn validate_totp_field(secret: &SecretField) -> Result<(), String> {
+    if let SecretField::Set(value) = secret {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            totp::validate_stored_secret(trimmed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Update only the encrypted TOTP secret for an item (e.g., after HOTP counter increment)
+pub fn update_encrypted_totp_secret(
+    conn: &Connection,
+    id: &str,
+    new_secret: &str,
+    imk: &[u8; 32],
+) -> Result<(), String> {
+    totp::validate_stored_secret(new_secret)?;
+    let encrypted = crypto::encrypt_field(new_secret.as_bytes(), imk, id.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE vault_items SET encrypted_totp_secret = ?1, updated_at = ?2 WHERE id = ?3",
+        params![encrypted, now, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Fetch title, account, and encrypted TOTP secret for a single item
+pub fn get_item_otp_record(
+    conn: &Connection,
+    id: &str,
+) -> Result<(String, Option<String>, Option<Vec<u8>>), String> {
+    conn.query_row(
+        "SELECT title, account, encrypted_totp_secret FROM vault_items WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Find an existing label by name (case-insensitive) or create one with a deterministic palette color
+pub fn find_or_create_label_by_name(conn: &Connection, name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Label name cannot be empty".into());
+    }
+
+    if let Ok(existing_id) = conn.query_row(
+        "SELECT id FROM labels WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+        params![trimmed],
+        |row| row.get::<_, String>(0),
+    ) {
+        return Ok(existing_id);
+    }
+
+    const PALETTE: [&str; 8] = [
+        "#3b82f6", "#10b981", "#8b5cf6", "#f59e0b", "#ef4444", "#06b6d4", "#ec4899", "#6366f1",
+    ];
+    let hash = trimmed
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let color = PALETTE[hash % PALETTE.len()].to_string();
+
+    insert_label(
+        conn,
+        &LabelPayload {
+            name: trimmed.to_string(),
+            color,
+        },
+    )
 }
 
 /// Delete a vault item by ID

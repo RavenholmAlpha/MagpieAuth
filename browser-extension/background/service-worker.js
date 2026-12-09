@@ -51,8 +51,9 @@ async function checkConnection() {
 
     if (response.ok) {
       const data = await response.json();
-      updateBadge(data.locked ? 'locked' : 'online');
-      return { connected: true, locked: data.locked };
+      const isLocked = typeof data.locked === 'boolean' ? data.locked : !data.unlocked;
+      updateBadge(isLocked ? 'locked' : 'online');
+      return { connected: true, locked: isLocked };
     } else {
       updateBadge('offline');
       return { connected: false, locked: true };

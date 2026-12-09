@@ -1,8 +1,8 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { motion, AnimatePresence } from "framer-motion";
-import { Lock } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { LockScreen } from "./components/LockScreen";
 import { TitleBar } from "./components/TitleBar";
 import { Header } from "./components/Header";
@@ -11,8 +11,19 @@ import { DetailDrawer } from "./components/DetailDrawer";
 import { AddEditDialog } from "./components/AddEditDialog";
 import { ExportImportDialog } from "./components/ExportImportDialog";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { QrScannerDialog } from "./components/QrScannerDialog";
 import { useIdleLock } from "./hooks/useIdleLock";
-import { getVaultItems, searchItems, getLabels, toggleWindowVisibility, hideWindow, exitApp, registerGlobalShortcut, syncLockState } from "./lib/tauri-api";
+import { usePlatform } from "./hooks/usePlatform";
+import {
+  getVaultItems,
+  searchItems,
+  getLabels,
+  hideWindow,
+  exitApp,
+  registerGlobalShortcut,
+  syncLockState,
+  setScreenSecurity,
+} from "./lib/tauri-api";
 import type { VaultItemBase, Label } from "./types";
 import { PatternSetupDialog } from "./components/PatternSetupDialog";
 import { LabelManager } from "./components/LabelManager";
@@ -23,27 +34,34 @@ export type LockMode = "strict" | "normal" | "relaxed";
 export type AuthMethod = "system" | "pattern";
 
 function App() {
+  const { t } = useTranslation();
+  const platform = usePlatform();
+
   // ======== State ========
   const [isLocked, setIsLocked] = useState(true);
   const [items, setItems] = useState<VaultItemBase[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<VaultItemBase | null>(null);
 
   const [isInitialized, setIsInitialized] = useState(() => {
     return localStorage.getItem("magpie_is_initialized") === "true";
   });
 
-  // Settings state
+  // Settings state (default to 'normal' to prevent disruptive instant-lock on native dialogs/Alt+Tab)
   const [lockMode, setLockMode] = useState<LockMode>(() => {
-    return (localStorage.getItem("magpie_lock_mode") as LockMode) || "strict";
+    return (localStorage.getItem("magpie_lock_mode") as LockMode) || "normal";
   });
   const [lockTimeoutMs, setLockTimeoutMs] = useState<number>(() => {
     const saved = localStorage.getItem("magpie_lock_timeout");
-    return saved ? parseInt(saved, 10) : 30000; // Default 30s
+    return saved ? parseInt(saved, 10) : 60000; // Default 60s
   });
 
   const [showAddEdit, setShowAddEdit] = useState(false);
   const [editingItem, setEditingItem] = useState<VaultItemBase | null>(null);
+  const [showQuickScanner, setShowQuickScanner] = useState(false);
+  const [pendingScannedPayload, setPendingScannedPayload] = useState<string | null>(null);
+  const [nativeScannerActive, setNativeScannerActive] = useState(false);
   const [showExportImport, setShowExportImport] = useState(false);
   const [showPatternSetup, setShowPatternSetup] = useState(false);
   const [showLabelManager, setShowLabelManager] = useState(false);
@@ -51,10 +69,11 @@ function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
-  
+
+  // Suspend auto-lock while native OS dialogs (file picker / Windows Hello) are open
+  const [lockSuspended, setLockSuspended] = useState(false);
+
   const [labels, setLabels] = useState<Label[]>([]);
-
-
 
   const [globalShortcut, setGlobalShortcut] = useState<string>(() => {
     return localStorage.getItem("magpie_global_shortcut") || "CommandOrControl+Shift+L";
@@ -64,17 +83,58 @@ function App() {
     return (localStorage.getItem("magpie_close_behavior") as "close" | "tray" | "ask") || "tray";
   });
 
-  // ======== Global Shortcut Registration ========
+  const [timeOffsetSecs, setTimeOffsetSecs] = useState<number>(() => {
+    const saved = localStorage.getItem("magpie_time_offset_secs");
+    const parsed = saved ? parseInt(saved, 10) : 0;
+    return Number.isFinite(parsed) ? Math.max(-3600, Math.min(3600, parsed)) : 0;
+  });
+
+  const [clipboardClearSecs, setClipboardClearSecs] = useState<number>(() => {
+    const saved = localStorage.getItem("magpie_clipboard_clear_secs");
+    if (saved === null) return 30;
+    const parsed = parseInt(saved, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 30;
+  });
+
+  // Android FLAG_SECURE anti-screenshot / task-switcher privacy (enabled by default)
+  const [screenSecurityEnabled, setScreenSecurityEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem("magpie_screen_security");
+    return saved === null ? true : saved !== "false";
+  });
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMessage(msg);
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), 3000);
+  }, []);
+
+  // ======== Android Screen Security (FLAG_SECURE) Sync ========
   useEffect(() => {
+    localStorage.setItem("magpie_screen_security", screenSecurityEnabled ? "true" : "false");
+    if (!platform.supportsScreenSecurity) return;
+    setScreenSecurity(screenSecurityEnabled).catch((e) => {
+      console.warn("Failed to update screen security flag:", e);
+    });
+  }, [screenSecurityEnabled, platform.supportsScreenSecurity]);
+
+  // ======== Global Shortcut Registration (Desktop only) ========
+  useEffect(() => {
+    if (!platform.supportsGlobalShortcut) return;
     let active = true;
 
     const setupShortcut = async () => {
       if (!active) return;
-      
+
       try {
         await registerGlobalShortcut(globalShortcut);
       } catch (e) {
         console.warn("Global shortcut registration failed", e);
+        if (active && globalShortcut) {
+          showToast(t("toast.shortcutFailed", { shortcut: globalShortcut }));
+        }
       }
     };
 
@@ -82,13 +142,12 @@ function App() {
 
     return () => {
       active = false;
-      // We don't need to unregister on unmount because the backend will 
-      // handle unregistering automatically when we call register_global_shortcut next time.
     };
-  }, [globalShortcut]);
+  }, [globalShortcut, platform.supportsGlobalShortcut, showToast, t]);
 
-  // ======== Window Close Behavior ========
+  // ======== Window Close Behavior (Desktop only) ========
   useEffect(() => {
+    if (!platform.supportsTray) return;
     let active = true;
     let unlistenFn: (() => void) | undefined;
 
@@ -96,22 +155,21 @@ function App() {
       const appWindow = getCurrentWindow();
       const unlisten = await appWindow.onCloseRequested(async (event) => {
         if (closeBehavior === "tray") {
-           event.preventDefault();
-           await hideWindow();
+          event.preventDefault();
+          await hideWindow();
         } else if (closeBehavior === "ask") {
-           event.preventDefault();
-           setShowCloseConfirm(true);
+          event.preventDefault();
+          setShowCloseConfirm(true);
         } else {
-           // closeBehavior === "close"
-           event.preventDefault();
-           await exitApp();
+          event.preventDefault();
+          await exitApp();
         }
       });
-      
+
       if (!active) {
-          unlisten();
+        unlisten();
       } else {
-          unlistenFn = unlisten;
+        unlistenFn = unlisten;
       }
     };
 
@@ -121,48 +179,39 @@ function App() {
       active = false;
       if (unlistenFn) unlistenFn();
     };
-  }, [closeBehavior]);
+  }, [closeBehavior, platform.supportsTray]);
 
   // ======== System Tray Menu Sync & Events ========
   useEffect(() => {
-    syncLockState(isLocked).catch(() => {});
+    syncLockState(isLocked).catch((e) => {
+      console.error("Failed to sync lock state:", e);
+    });
   }, [isLocked]);
 
   // ======== Data Loading ========
   const loadItems = useCallback(async () => {
     try {
-      const data = await getVaultItems();
+      const [data, labelData] = await Promise.all([getVaultItems(), getLabels()]);
       setItems(data);
-      const labelData = await getLabels();
       setLabels(labelData);
+      setSelectedLabelId((prev) =>
+        prev && !labelData.some((l) => l.id === prev) ? null : prev
+      );
     } catch (e) {
       console.error("Failed to load items/labels:", e);
     }
   }, []);
 
-  const handleSearch = useCallback(async (query: string) => {
-    setSearchQuery(query);
-    try {
-      if (query.trim()) {
-        const data = await searchItems(query);
-        setItems(data);
-      } else {
-        loadItems();
-      }
-    } catch {
-      // ignore
-    }
-  }, [loadItems]);
-
   // Debounced search
   useEffect(() => {
+    if (isLocked) return;
     const timer = setTimeout(() => {
       if (searchQuery.trim()) {
         searchItems(searchQuery).then(setItems).catch(() => {});
-      } else if (!isLocked) {
+      } else {
         loadItems();
       }
-    }, 200);
+    }, 180);
     return () => clearTimeout(timer);
   }, [searchQuery, isLocked, loadItems]);
 
@@ -172,18 +221,31 @@ function App() {
     }
   }, [isLocked, loadItems]);
 
+  // Client-side label filter layered over vault items / search results
+  const visibleItems = useMemo(() => {
+    if (!selectedLabelId) return items;
+    return items.filter((item) => item.labelId === selectedLabelId);
+  }, [items, selectedLabelId]);
+
+  const hasActiveFilter = Boolean(searchQuery.trim() || selectedLabelId);
+
   // ======== Auto-Lock Handlers ========
   const handleLock = useCallback(() => {
     if (isLocked || !isInitialized) return;
     setIsLocked(true);
     setSelectedItem(null);
     setShowAddEdit(false);
+    setShowQuickScanner(false);
+    setPendingScannedPayload(null);
     setShowSettings(false);
     setShowExportImport(false);
+    setShowLabelManager(false);
+    setShowPatternSetup(false);
   }, [isLocked, isInitialized]);
 
-  // Listen for 'tray-lock-request' from rust system tray menu
+  // Listen for 'tray-lock-request' from rust system tray menu (Desktop only)
   useEffect(() => {
+    if (!platform.supportsTray) return;
     let unlistenFn: (() => void) | undefined;
     const setupTrayListener = async () => {
       const unlisten = await listen("tray-lock-request", () => {
@@ -195,9 +257,73 @@ function App() {
     return () => {
       if (unlistenFn) unlistenFn();
     };
-  }, [handleLock]);
+  }, [handleLock, platform.supportsTray]);
 
-  useIdleLock(handleLock, lockMode, lockTimeoutMs);
+  // Pause auto-lock when locked, during initial setup, or when native file/auth/scanner overlays are active
+  useIdleLock(
+    handleLock,
+    lockMode,
+    lockTimeoutMs,
+    isLocked || !isInitialized || lockSuspended || showExportImport || showQuickScanner || nativeScannerActive,
+    platform.isMobile
+  );
+
+  // ======== Global Keyboard Shortcuts (Ctrl+F, /, Esc) ========
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isLocked || !isInitialized) return;
+
+      // Ctrl/Cmd+F -> focus search bar
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      // '/' when not typing in an input -> focus search bar
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const isEditingField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "/" && !isEditingField && !showAddEdit && !showSettings && !showExportImport) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      // Escape closes topmost modal/drawer in priority order
+      if (e.key === "Escape") {
+        if (showCloseConfirm) {
+          setShowCloseConfirm(false);
+        } else if (showPatternSetup) {
+          setShowPatternSetup(false);
+        } else if (showLabelManager) {
+          setShowLabelManager(false);
+        } else if (showExportImport) {
+          setShowExportImport(false);
+        } else if (showAddEdit) {
+          setShowAddEdit(false);
+          setEditingItem(null);
+        } else if (selectedItem) {
+          setSelectedItem(null);
+        } else if (showSettings) {
+          setShowSettings(false);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    isLocked,
+    isInitialized,
+    showCloseConfirm,
+    showPatternSetup,
+    showLabelManager,
+    showExportImport,
+    showAddEdit,
+    selectedItem,
+    showSettings,
+  ]);
 
   // Sync settings to localStorage
   useEffect(() => {
@@ -205,7 +331,9 @@ function App() {
     localStorage.setItem("magpie_lock_timeout", lockTimeoutMs.toString());
     localStorage.setItem("magpie_global_shortcut", globalShortcut);
     localStorage.setItem("magpie_close_behavior", closeBehavior);
-  }, [lockMode, lockTimeoutMs, globalShortcut, closeBehavior]);
+    localStorage.setItem("magpie_time_offset_secs", timeOffsetSecs.toString());
+    localStorage.setItem("magpie_clipboard_clear_secs", clipboardClearSecs.toString());
+  }, [lockMode, lockTimeoutMs, globalShortcut, closeBehavior, timeOffsetSecs, clipboardClearSecs]);
 
   // ======== Handlers ========
   const handleUnlock = () => {
@@ -214,11 +342,13 @@ function App() {
 
   const handleAddNew = () => {
     setEditingItem(null);
+    setPendingScannedPayload(null);
     setShowAddEdit(true);
   };
 
   const handleEdit = (item: VaultItemBase) => {
     setEditingItem(item);
+    setPendingScannedPayload(null);
     setShowAddEdit(true);
     setSelectedItem(null);
   };
@@ -226,16 +356,16 @@ function App() {
   const handleItemDeleted = () => {
     setSelectedItem(null);
     loadItems();
+    showToast(t("toast.itemDeleted"));
   };
 
-  const handleSaved = () => {
+  const handleSaved = (message?: string) => {
     loadItems();
     setEditingItem(null);
-  };
-
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
+    setPendingScannedPayload(null);
+    if (message) {
+      showToast(message);
+    }
   };
 
   const handleExportImportComplete = (msg: string) => {
@@ -257,9 +387,20 @@ function App() {
 
   // ======== Render ========
   return (
-    <div className="h-screen w-screen flex justify-center bg-background overflow-hidden select-none">
-      <div className="w-full max-w-[420px] h-full relative flex flex-col shadow-[0_0_50px_rgba(0,0,0,0.5)] bg-background border-x border-white/5">
-        
+    <div
+      className={`h-screen w-screen flex flex-col overflow-hidden select-none ${
+        nativeScannerActive ? "bg-transparent" : "bg-background"
+      } ${platform.isMobile ? "pt-safe pb-safe" : ""}`}
+    >
+      {/* Persistent Window Title Bar (Windows custom frameless controls, macOS clean overlay drag bar, hidden on mobile) */}
+      <TitleBar />
+
+      {/* Main App Viewport */}
+      <div
+        className={`flex-1 w-full relative flex flex-col min-h-0 overflow-hidden ${
+          platform.isMobile ? "" : "max-w-[540px] mx-auto"
+        } ${nativeScannerActive ? "bg-transparent" : "bg-background"}`}
+      >
         {/* Setup Wizard */}
         <AnimatePresence>
           {!isInitialized && (
@@ -281,124 +422,170 @@ function App() {
         {/* Main Layout */}
         <motion.div
           initial={{ opacity: 0 }}
-          animate={{ opacity: isLocked ? 0 : 1 }}
-          transition={{ duration: 0.4, delay: 0.2 }}
-          className="flex flex-col w-full h-full absolute inset-0"
+          animate={{ opacity: isLocked || nativeScannerActive ? 0 : 1 }}
+          transition={{ duration: 0.25 }}
+          className={`flex flex-col w-full h-full absolute inset-0 ${
+            nativeScannerActive ? "pointer-events-none" : ""
+          }`}
         >
-        {/* Window Title Bar */}
-        <TitleBar />
+          {/* Header (Top Navigation, Search, Quick Scan on mobile & Label Filter Chips) */}
+          <Header
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            searchInputRef={searchInputRef}
+            labels={labels}
+            selectedLabelId={selectedLabelId}
+            onSelectLabel={setSelectedLabelId}
+            onManageLabels={() => setShowLabelManager(true)}
+            onAddNew={handleAddNew}
+            onQuickScan={() => setShowQuickScanner(true)}
+            onOpenSettings={() => setShowSettings(!showSettings)}
+            onManualLock={handleLock}
+          />
 
-        {/* Header (Top Navigation & Search) */}
-        <Header
-          searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
-          onAddNew={handleAddNew}
-          onOpenSettings={() => setShowSettings(!showSettings)}
-          onManualLock={handleLock}
+          {/* Main Content Area */}
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            <VaultList
+              items={visibleItems}
+              selectedId={selectedItem?.id ?? null}
+              hasActiveFilter={hasActiveFilter}
+              onClearFilters={() => {
+                setSearchQuery("");
+                setSelectedLabelId(null);
+              }}
+              onSelect={(item) => setSelectedItem(item)}
+              onToast={showToast}
+            />
+          </div>
+        </motion.div>
+
+        {/* Settings Panel */}
+        <SettingsPanel
+          isOpen={showSettings}
+          onClose={() => setShowSettings(false)}
+          onExport={handleOpenExport}
+          onImport={handleOpenImport}
+          lockMode={lockMode}
+          onLockModeChange={setLockMode}
+          lockTimeoutMs={lockTimeoutMs}
+          onLockTimeoutChange={setLockTimeoutMs}
+          onOpenPatternSetup={() => {
+            setShowSettings(false);
+            setShowPatternSetup(true);
+          }}
+          globalShortcut={globalShortcut}
+          onGlobalShortcutChange={setGlobalShortcut}
+          closeBehavior={closeBehavior}
+          onCloseBehaviorChange={setCloseBehavior}
+          timeOffsetSecs={timeOffsetSecs}
+          onTimeOffsetChange={setTimeOffsetSecs}
+          clipboardClearSecs={clipboardClearSecs}
+          onClipboardClearSecsChange={setClipboardClearSecs}
+          screenSecurityEnabled={screenSecurityEnabled}
+          onScreenSecurityChange={setScreenSecurityEnabled}
+          onManageLabels={() => {
+            setShowSettings(false);
+            setShowLabelManager(true);
+          }}
         />
 
-        {/* Main Content Area */}
-        <div className="flex-1 flex min-h-0 overflow-hidden">
-          {/* Vault List */}
-          <VaultList
-            items={items}
-            selectedId={selectedItem?.id ?? null}
-            onSelect={(item) => setSelectedItem(item)}
-          />
-        </div>
-      </motion.div>
+        {/* Detail Drawer */}
+        <DetailDrawer
+          item={selectedItem}
+          onClose={() => setSelectedItem(null)}
+          onEdit={handleEdit}
+          onDeleted={handleItemDeleted}
+          onToast={showToast}
+        />
 
-      {/* Settings Panel */}
-      <SettingsPanel
-        isOpen={showSettings}
-        onClose={() => setShowSettings(false)}
-        onExport={handleOpenExport}
-        onImport={handleOpenImport}
-        lockMode={lockMode}
-        onLockModeChange={setLockMode}
-        lockTimeoutMs={lockTimeoutMs}
-        onLockTimeoutChange={setLockTimeoutMs}
+        {/* Add/Edit Dialog */}
+        <AddEditDialog
+          isOpen={showAddEdit}
+          editingItem={editingItem}
+          labels={labels}
+          initialScannedPayload={pendingScannedPayload}
+          onClose={() => {
+            setShowAddEdit(false);
+            setEditingItem(null);
+            setPendingScannedPayload(null);
+          }}
+          onSaved={handleSaved}
+          onManageLabels={() => setShowLabelManager(true)}
+          onSuspendAutoLock={setLockSuspended}
+          onNativeScanningChange={setNativeScannerActive}
+        />
 
-        onOpenPatternSetup={() => { setShowSettings(false); setShowPatternSetup(true); }}
-        globalShortcut={globalShortcut}
-        onGlobalShortcutChange={setGlobalShortcut}
-        closeBehavior={closeBehavior}
-        onCloseBehaviorChange={setCloseBehavior}
-        onManageLabels={() => { setShowSettings(false); setShowLabelManager(true); }}
-      />
+        {/* Mobile Quick QR Scanner (launched directly from Header) */}
+        <QrScannerDialog
+          isOpen={showQuickScanner}
+          onClose={() => setShowQuickScanner(false)}
+          onNativeScanningChange={setNativeScannerActive}
+          onScanSuccess={(decoded) => {
+            setShowQuickScanner(false);
+            setEditingItem(null);
+            setPendingScannedPayload(decoded);
+            setShowAddEdit(true);
+          }}
+        />
 
-      {/* Detail Drawer */}
-      <DetailDrawer
-        item={selectedItem}
-        onClose={() => setSelectedItem(null)}
-        onEdit={handleEdit}
-        onDeleted={handleItemDeleted}
-      />
+        {/* Label Manager Dialog */}
+        <LabelManager
+          isOpen={showLabelManager}
+          onClose={() => setShowLabelManager(false)}
+          onLabelsChange={(updated) => {
+            setLabels(updated);
+            loadItems();
+          }}
+        />
 
-      {/* Add/Edit Dialog */}
-      <AddEditDialog
-        isOpen={showAddEdit}
-        editingItem={editingItem}
-        labels={labels}
-        onClose={() => { setShowAddEdit(false); setEditingItem(null); }}
-        onSaved={handleSaved}
-        onManageLabels={() => setShowLabelManager(true)}
-      />
+        {/* Export/Import Dialog */}
+        <ExportImportDialog
+          isOpen={showExportImport}
+          mode={exportImportMode}
+          onClose={() => setShowExportImport(false)}
+          onComplete={handleExportImportComplete}
+        />
 
-      {/* Label Manager Dialog */}
-      <LabelManager
-        isOpen={showLabelManager}
-        onClose={() => setShowLabelManager(false)}
-        onLabelsChange={setLabels}
-      />
+        {/* Pattern Setup Dialog */}
+        <PatternSetupDialog
+          isOpen={showPatternSetup}
+          onClose={() => setShowPatternSetup(false)}
+          onSetSuccess={() => {
+            setShowPatternSetup(false);
+            showToast(t("toast.patternUpdated"));
+          }}
+        />
 
-      {/* Export/Import Dialog */}
-      <ExportImportDialog
-        isOpen={showExportImport}
-        mode={exportImportMode}
-        onClose={() => setShowExportImport(false)}
-        onComplete={handleExportImportComplete}
-      />
+        {/* Close Confirm Dialog */}
+        <CloseConfirmDialog
+          isOpen={showCloseConfirm}
+          onCancel={() => setShowCloseConfirm(false)}
+          onExit={async () => {
+            setShowCloseConfirm(false);
+            await exitApp();
+          }}
+          onMinimizeToTray={async () => {
+            setShowCloseConfirm(false);
+            await hideWindow();
+          }}
+        />
 
-      {/* Pattern Setup Dialog */}
-      <PatternSetupDialog
-        isOpen={showPatternSetup}
-        onClose={() => setShowPatternSetup(false)}
-        onSetSuccess={() => {
-          setShowPatternSetup(false);
-          showToast("Pattern lock updated successfully!");
-        }}
-      />
-
-      {/* Close Confirm Dialog */}
-      <CloseConfirmDialog
-        isOpen={showCloseConfirm}
-        onCancel={() => setShowCloseConfirm(false)}
-        onExit={async () => {
-             setShowCloseConfirm(false);
-             await exitApp();
-        }}
-        onMinimizeToTray={async () => {
-             setShowCloseConfirm(false);
-             await hideWindow();
-        }}
-      />
-
-      {/* Toast */}
-      <AnimatePresence>
-        {toastMessage && (
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 20 }}
-            className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[100]
-                       px-5 py-3 rounded-xl glass-strong text-xs text-primary
-                       border border-border-subtle shadow-2xl backdrop-blur-md"
-          >
-            {toastMessage}
-          </motion.div>
-        )}
-      </AnimatePresence>
+        {/* Toast */}
+        <AnimatePresence>
+          {toastMessage && (
+            <motion.div
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 20 }}
+              className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[115]
+                         max-w-[calc(100%-32px)] text-center
+                         px-4 py-2.5 rounded-xl glass-strong text-xs text-primary
+                         border border-border shadow-2xl backdrop-blur-md"
+            >
+              {toastMessage}
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </div>
   );

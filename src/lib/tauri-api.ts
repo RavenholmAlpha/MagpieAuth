@@ -4,10 +4,28 @@ import type {
   PasswordResponse,
   TotpCodeResponse,
   OtpauthParseResult,
+  OtpConfigInput,
+  OtpMetaResponse,
+  MigrationImportItem,
+  ImportSummary,
   ItemPayload,
   Label,
   LabelPayload,
+  PlatformInfo,
+  ExportTextResponse,
 } from "../types";
+
+// ============================================================
+// Platform Capabilities & Screen Security
+// ============================================================
+
+export async function getPlatformInfo(): Promise<PlatformInfo> {
+  return invoke<PlatformInfo>("get_platform_info");
+}
+
+export async function setScreenSecurity(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_screen_security", { enabled });
+}
 
 // ============================================================
 // Vault CRUD
@@ -57,7 +75,7 @@ export async function deleteLabel(id: string): Promise<void> {
 }
 
 // ============================================================
-// Sensitive Data Access
+// Sensitive Data Access & OTP Operations
 // ============================================================
 
 export async function getPasswordPlaintext(
@@ -66,12 +84,53 @@ export async function getPasswordPlaintext(
   return invoke<PasswordResponse>("get_password_plaintext", { id });
 }
 
-export async function getTotpCode(id: string): Promise<TotpCodeResponse> {
-  return invoke<TotpCodeResponse>("get_totp_code", { id });
+export async function getTotpCode(
+  id: string,
+  timeOffsetSecs?: number
+): Promise<TotpCodeResponse> {
+  return invoke<TotpCodeResponse>("get_totp_code", {
+    id,
+    timeOffsetSecs: timeOffsetSecs ?? 0,
+  });
+}
+
+export async function incrementHotpCounter(
+  id: string
+): Promise<TotpCodeResponse> {
+  return invoke<TotpCodeResponse>("increment_hotp_counter", { id });
+}
+
+export async function setHotpCounter(
+  id: string,
+  counter: number
+): Promise<TotpCodeResponse> {
+  return invoke<TotpCodeResponse>("set_hotp_counter", { id, counter });
 }
 
 export async function parseOtpauthUri(uri: string): Promise<OtpauthParseResult> {
   return invoke<OtpauthParseResult>("parse_otpauth_uri", { uri });
+}
+
+export async function buildOtpUri(config: OtpConfigInput): Promise<string> {
+  return invoke<string>("build_otp_uri", { config });
+}
+
+export async function getItemOtpMeta(id: string): Promise<OtpMetaResponse> {
+  return invoke<OtpMetaResponse>("get_item_otp_meta", { id });
+}
+
+export async function getItemOtpauthUri(id: string): Promise<string> {
+  return invoke<string>("get_item_otpauth_uri", { id });
+}
+
+export async function importMigrationEntries(
+  entries: MigrationImportItem[],
+  skipDuplicates = true
+): Promise<ImportSummary> {
+  return invoke<ImportSummary>("import_migration_entries", {
+    entries,
+    skipDuplicates,
+  });
 }
 
 export async function getRemainingSeconds(): Promise<number> {
@@ -137,9 +196,50 @@ export async function exportVault(
   return invoke<void>("export_vault", { password, filePath });
 }
 
+export async function exportVaultBytes(password: string): Promise<number[]> {
+  return invoke<number[]>("export_vault_bytes", { password });
+}
+
 export async function importVault(
   filePath: string,
   password: string
 ): Promise<number> {
   return invoke<number>("import_vault", { filePath, password });
+}
+
+export async function importVaultBytes(
+  fileBytes: number[],
+  password: string
+): Promise<number> {
+  return invoke<number>("import_vault_bytes", { fileBytes, password });
+}
+
+export async function exportOtpUris(filePath: string): Promise<number> {
+  return invoke<number>("export_otp_uris", { filePath });
+}
+
+export async function exportOtpUrisText(): Promise<ExportTextResponse> {
+  return invoke<ExportTextResponse>("export_otp_uris_text");
+}
+
+export async function importExternalFile(
+  filePath: string,
+  skipDuplicates = true
+): Promise<ImportSummary> {
+  return invoke<ImportSummary>("import_external_file", {
+    filePath,
+    skipDuplicates,
+  });
+}
+
+export async function importExternalText(
+  content: string,
+  fileHint?: string | null,
+  skipDuplicates = true
+): Promise<ImportSummary> {
+  return invoke<ImportSummary>("import_external_text", {
+    content,
+    fileHint: fileHint ?? null,
+    skipDuplicates,
+  });
 }

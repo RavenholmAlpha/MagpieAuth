@@ -1,14 +1,17 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
-use crate::{auth, crypto, db, security, totp};
+use crate::{auth, crypto, db, import_export, security, totp};
 
-/// Shared app state holding the database connection and IMK
+/// Shared app state holding the database connection, IMK, session, and cross-platform data directory
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
     pub imk: [u8; 32],
     pub session: security::SecuritySession,
+    pub data_dir: PathBuf,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -17,6 +20,61 @@ pub struct PasswordResponse {
     pub success: bool,
     pub plaintext: Option<String>,
     pub error: Option<String>,
+}
+
+/// Platform capability metadata sent to frontend for OS-native UI adaptation
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInfo {
+    pub os: &'static str,
+    pub is_mobile: bool,
+    pub is_desktop: bool,
+    pub supports_tray: bool,
+    pub supports_global_shortcut: bool,
+    pub supports_native_scanner: bool,
+    pub supports_screen_security: bool,
+}
+
+#[tauri::command]
+pub fn get_platform_info() -> PlatformInfo {
+    #[cfg(windows)]
+    const OS: &str = "windows";
+    #[cfg(target_os = "macos")]
+    const OS: &str = "macos";
+    #[cfg(target_os = "android")]
+    const OS: &str = "android";
+    #[cfg(target_os = "ios")]
+    const OS: &str = "ios";
+    #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
+    const OS: &str = "linux";
+
+    let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+    let is_desktop = !is_mobile;
+
+    PlatformInfo {
+        os: OS,
+        is_mobile,
+        is_desktop,
+        supports_tray: is_desktop,
+        supports_global_shortcut: is_desktop,
+        supports_native_scanner: cfg!(target_os = "android"),
+        supports_screen_security: cfg!(target_os = "android"),
+    }
+}
+
+/// Toggle Android FLAG_SECURE screen capture & recent-apps thumbnail protection
+#[tauri::command]
+pub fn set_screen_security(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_magpie_android::{MagpieAndroidExt, ScreenSecurityRequest};
+        app.magpie_android()
+            .set_screen_security(ScreenSecurityRequest { enabled })?;
+    }
+    Ok(enabled)
 }
 
 // ============================================================
@@ -102,7 +160,7 @@ pub fn delete_label(state: State<'_, Arc<AppState>>, id: String) -> Result<(), S
 }
 
 // ============================================================
-// Sensitive Data Access (requires system auth)
+// Sensitive Data Access (requires unlocked session)
 // ============================================================
 
 #[tauri::command]
@@ -153,59 +211,144 @@ pub fn get_password_plaintext(state: State<'_, Arc<AppState>>, id: String) -> Pa
 }
 
 #[tauri::command]
-pub fn get_totp_code(state: State<'_, Arc<AppState>>, id: String) -> totp::TotpCodeResponse {
+pub fn get_totp_code(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    time_offset_secs: Option<i64>,
+) -> totp::TotpCodeResponse {
     if let Err(e) = state.session.require_unlocked() {
-        return totp::TotpCodeResponse {
-            success: false,
-            code: None,
-            valid_until: None,
-            step: None,
-            error: Some(e),
-        };
+        return totp::TotpCodeResponse::err(e);
     }
 
     let conn = match state.db.lock() {
         Ok(c) => c,
-        Err(e) => {
-            return totp::TotpCodeResponse {
-                success: false,
-                code: None,
-                valid_until: None,
-                step: None,
-                error: Some(e.to_string()),
-            }
-        }
+        Err(e) => return totp::TotpCodeResponse::err(e.to_string()),
     };
 
     match db::get_encrypted_totp_secret(&conn, &id) {
         Ok(Some(blob)) => match crypto::decrypt_field(&blob, &state.imk, id.as_bytes()) {
             Ok(secret_bytes) => {
                 let secret_str = String::from_utf8_lossy(&secret_bytes).to_string();
-                totp::generate_totp_code(&secret_str)
+                totp::generate_totp_code_with_offset(&secret_str, time_offset_secs.unwrap_or(0))
             }
-            Err(e) => totp::TotpCodeResponse {
-                success: false,
-                code: None,
-                valid_until: None,
-                step: None,
-                error: Some(e.to_string()),
-            },
+            Err(e) => totp::TotpCodeResponse::err(e.to_string()),
         },
-        Ok(None) => totp::TotpCodeResponse {
-            success: false,
-            code: None,
-            valid_until: None,
-            step: None,
-            error: Some("No TOTP secret stored for this item".into()),
-        },
-        Err(e) => totp::TotpCodeResponse {
-            success: false,
-            code: None,
-            valid_until: None,
-            step: None,
-            error: Some(e),
-        },
+        Ok(None) => totp::TotpCodeResponse::err("No OTP secret stored for this item"),
+        Err(e) => totp::TotpCodeResponse::err(e),
     }
+}
+
+/// Shared helper to advance or set an HOTP item's counter in DB and return the new OTP code
+pub fn update_hotp_counter_internal(
+    conn: &rusqlite::Connection,
+    imk: &[u8; 32],
+    id: &str,
+    next_counter: Option<u64>,
+) -> totp::TotpCodeResponse {
+    let (title, account, blob_opt) = match db::get_item_otp_record(conn, id) {
+        Ok(rec) => rec,
+        Err(e) => return totp::TotpCodeResponse::err(e),
+    };
+
+    let Some(blob) = blob_opt else {
+        return totp::TotpCodeResponse::err("No OTP secret stored for this item");
+    };
+
+    let secret_bytes = match crypto::decrypt_field(&blob, imk, id.as_bytes()) {
+        Ok(b) => b,
+        Err(e) => return totp::TotpCodeResponse::err(e.to_string()),
+    };
+
+    let secret_str = String::from_utf8_lossy(&secret_bytes).to_string();
+    let mut cfg = match totp::parse_stored_secret(&secret_str) {
+        Ok(c) => c,
+        Err(e) => return totp::TotpCodeResponse::err(e),
+    };
+
+    if cfg.otp_type != totp::OtpType::Hotp {
+        return totp::TotpCodeResponse::err("Item is not configured as HOTP");
+    }
+
+    cfg.counter = match next_counter {
+        Some(c) => c,
+        None => cfg.counter.saturating_add(1),
+    };
+
+    let updated_uri = cfg.to_uri(Some(&title), account.as_deref());
+    if let Err(e) = db::update_encrypted_totp_secret(conn, id, &updated_uri, imk) {
+        return totp::TotpCodeResponse::err(e);
+    }
+
+    totp::generate_totp_code(&updated_uri)
+}
+
+#[tauri::command]
+pub fn increment_hotp_counter(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> totp::TotpCodeResponse {
+    if let Err(e) = state.session.require_unlocked() {
+        return totp::TotpCodeResponse::err(e);
+    }
+
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(e) => return totp::TotpCodeResponse::err(e.to_string()),
+    };
+
+    update_hotp_counter_internal(&conn, &state.imk, &id, None)
+}
+
+#[tauri::command]
+pub fn set_hotp_counter(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    counter: u64,
+) -> totp::TotpCodeResponse {
+    if let Err(e) = state.session.require_unlocked() {
+        return totp::TotpCodeResponse::err(e);
+    }
+
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(e) => return totp::TotpCodeResponse::err(e.to_string()),
+    };
+
+    update_hotp_counter_internal(&conn, &state.imk, &id, Some(counter))
+}
+
+#[tauri::command]
+pub fn get_item_otp_meta(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<totp::OtpMetaResponse, String> {
+    state.session.require_unlocked()?;
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+
+    let blob = db::get_encrypted_totp_secret(&conn, &id)?
+        .ok_or_else(|| "No OTP secret stored for this item".to_string())?;
+    let secret_bytes =
+        crypto::decrypt_field(&blob, &state.imk, id.as_bytes()).map_err(|e| e.to_string())?;
+    let secret_str = String::from_utf8_lossy(&secret_bytes).to_string();
+    let cfg = totp::parse_stored_secret(&secret_str)?;
+    Ok(cfg.meta())
+}
+
+#[tauri::command]
+pub fn get_item_otpauth_uri(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<String, String> {
+    state.session.require_unlocked()?;
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+
+    let (title, account, blob_opt) = db::get_item_otp_record(&conn, &id)?;
+    let blob = blob_opt.ok_or_else(|| "No OTP secret stored for this item".to_string())?;
+    let secret_bytes =
+        crypto::decrypt_field(&blob, &state.imk, id.as_bytes()).map_err(|e| e.to_string())?;
+    let secret_str = String::from_utf8_lossy(&secret_bytes).to_string();
+    let cfg = totp::parse_stored_secret(&secret_str)?;
+    Ok(cfg.to_uri(Some(&title), account.as_deref()))
 }
 
 // ============================================================
@@ -214,10 +357,11 @@ pub fn get_totp_code(state: State<'_, Arc<AppState>>, id: String) -> totp::TotpC
 
 #[tauri::command]
 pub async fn verify_system_auth(
+    app: tauri::AppHandle,
     window: tauri::Window,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    let verified = auth::verify_user(window).await?;
+    let verified = auth::verify_user(&app, window).await?;
     if verified {
         state.session.unlock();
     }
@@ -225,8 +369,8 @@ pub async fn verify_system_auth(
 }
 
 #[tauri::command]
-pub async fn check_system_auth_available() -> bool {
-    auth::is_auth_available().await
+pub async fn check_system_auth_available(app: tauri::AppHandle) -> bool {
+    auth::is_auth_available(&app).await
 }
 
 #[tauri::command]
@@ -235,7 +379,7 @@ pub fn set_pattern_lock(state: State<'_, Arc<AppState>>, pattern: String) -> Res
         return Err("Pattern cannot be empty".into());
     }
 
-    let has_existing_pattern = crypto::retrieve_pattern()
+    let has_existing_pattern = crypto::retrieve_pattern_in(&state.data_dir)
         .map_err(|e| e.to_string())?
         .is_some();
     let has_existing_items = {
@@ -248,14 +392,14 @@ pub fn set_pattern_lock(state: State<'_, Arc<AppState>>, pattern: String) -> Res
     }
 
     let hash = crypto::hash_pattern(&pattern).map_err(|e| e.to_string())?;
-    crypto::store_pattern(&hash).map_err(|e| e.to_string())?;
+    crypto::store_pattern_in(&state.data_dir, &hash).map_err(|e| e.to_string())?;
     state.session.unlock();
     Ok(())
 }
 
 #[tauri::command]
 pub fn verify_pattern_lock(state: State<'_, Arc<AppState>>, pattern: String) -> Result<bool, String> {
-    match crypto::retrieve_pattern() {
+    match crypto::retrieve_pattern_in(&state.data_dir) {
         Ok(Some(hash)) => verify_pattern_lock_with_hash(&state.session, &pattern, &hash),
         Ok(None) => Err("No pattern set".into()),
         Err(e) => Err(e.to_string()),
@@ -286,13 +430,16 @@ fn verify_pattern_lock_with_hash(
 }
 
 #[tauri::command]
-pub fn has_pattern_lock() -> bool {
-    crypto::retrieve_pattern()
+pub fn has_pattern_lock(state: State<'_, Arc<AppState>>) -> bool {
+    crypto::retrieve_pattern_in(&state.data_dir)
         .map(|opt| opt.is_some())
         .unwrap_or(false)
 }
 
-/// Parse an otpauth:// URI into its components
+// ============================================================
+// OTP URI / Migration / Config Builders
+// ============================================================
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OtpauthParseResult {
@@ -300,27 +447,104 @@ pub struct OtpauthParseResult {
     pub secret: Option<String>,
     pub issuer: Option<String>,
     pub account_name: Option<String>,
+    pub otp_type: Option<totp::OtpType>,
+    pub algorithm: Option<totp::OtpAlgorithm>,
+    pub digits: Option<usize>,
+    pub period: Option<u64>,
+    pub counter: Option<u64>,
+    pub t0: Option<i64>,
+    pub normalized_uri: Option<String>,
+    pub migration_entries: Option<Vec<totp::ParsedOtpEntry>>,
     pub error: Option<String>,
 }
 
-#[tauri::command]
-pub fn parse_otpauth_uri(uri: String) -> OtpauthParseResult {
-    match totp::parse_otpauth_uri(&uri) {
-        Ok((secret, issuer, account_name)) => OtpauthParseResult {
+impl OtpauthParseResult {
+    fn from_config(cfg: totp::OtpConfig) -> Self {
+        let normalized_uri = cfg.to_uri(None, None);
+        Self {
             success: true,
-            secret: Some(secret),
-            issuer,
-            account_name,
+            secret: Some(cfg.secret),
+            issuer: cfg.issuer,
+            account_name: cfg.account_name,
+            otp_type: Some(cfg.otp_type),
+            algorithm: Some(cfg.algorithm),
+            digits: Some(cfg.digits),
+            period: Some(cfg.period),
+            counter: Some(cfg.counter),
+            t0: Some(cfg.t0),
+            normalized_uri: Some(normalized_uri),
+            migration_entries: None,
             error: None,
-        },
-        Err(e) => OtpauthParseResult {
+        }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
             success: false,
             secret: None,
             issuer: None,
             account_name: None,
-            error: Some(e),
-        },
+            otp_type: None,
+            algorithm: None,
+            digits: None,
+            period: None,
+            counter: None,
+            t0: None,
+            normalized_uri: None,
+            migration_entries: None,
+            error: Some(msg.into()),
+        }
     }
+}
+
+#[tauri::command]
+pub fn parse_otpauth_uri(uri: String) -> OtpauthParseResult {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return OtpauthParseResult::err("Empty OTP input");
+    }
+
+    if totp::is_migration_uri(trimmed) {
+        return match totp::parse_otpauth_migration_uri(trimmed) {
+            Ok(entries) => {
+                let first = entries.first().cloned();
+                OtpauthParseResult {
+                    success: true,
+                    secret: first.as_ref().map(|e| e.secret.clone()),
+                    issuer: first.as_ref().and_then(|e| e.issuer.clone()),
+                    account_name: first.as_ref().and_then(|e| e.account_name.clone()),
+                    otp_type: first.as_ref().map(|e| e.otp_type),
+                    algorithm: first.as_ref().map(|e| e.algorithm),
+                    digits: first.as_ref().map(|e| e.digits),
+                    period: first.as_ref().map(|e| e.period),
+                    counter: first.as_ref().map(|e| e.counter),
+                    t0: first.as_ref().map(|e| e.t0),
+                    normalized_uri: first.as_ref().map(|e| e.uri.clone()),
+                    migration_entries: Some(entries),
+                    error: None,
+                }
+            }
+            Err(e) => OtpauthParseResult::err(e),
+        };
+    }
+
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return match import_export::parse_single_json_otp(trimmed) {
+            Ok(cfg) => OtpauthParseResult::from_config(cfg),
+            Err(e) => OtpauthParseResult::err(e),
+        };
+    }
+
+    match totp::parse_otp_uri_config(trimmed) {
+        Ok(cfg) => OtpauthParseResult::from_config(cfg),
+        Err(e) => OtpauthParseResult::err(e),
+    }
+}
+
+#[tauri::command]
+pub fn build_otp_uri(config: totp::OtpConfigInput) -> Result<String, String> {
+    let cfg = totp::build_otp_config(&config)?;
+    Ok(cfg.to_uri(None, None))
 }
 
 #[tauri::command]
@@ -329,7 +553,8 @@ pub fn get_remaining_seconds() -> u64 {
 }
 
 // ============================================================
-// Export / Import
+// Export / Import (.magpie + Multi-format External Imports + URI Export)
+// Includes both file-path commands (desktop) and content/bytes commands (Android SAF compatible)
 // ============================================================
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -354,23 +579,166 @@ struct ExportData {
     labels: Vec<db::Label>,
 }
 
-#[tauri::command]
-pub async fn export_vault(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationImportItem {
+    pub title: String,
+    pub account: Option<String>,
+    pub otp_uri: String,
+    pub label_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTextResponse {
+    pub content: String,
+    pub count: u32,
+}
+
+async fn require_export_import_auth(
+    app: &tauri::AppHandle,
     window: tauri::Window,
-    state: State<'_, Arc<AppState>>,
-    password: String,
-    file_path: String,
+    state: &Arc<AppState>,
 ) -> Result<(), String> {
-    // Verify user identity
-    match auth::verify_user(window).await {
-        Ok(true) => {}
-        Ok(false) => return Err("Authentication denied".into()),
-        Err(e) => return Err(format!("Authentication error: {}", e)),
+    state.session.require_unlocked()?;
+    if auth::is_auth_available(app).await {
+        match auth::verify_user(app, window).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Authentication denied".into()),
+            Err(e) => Err(format!("Authentication error: {}", e)),
+        }
+    } else {
+        // Device has no OS biometric/PIN configured; rely on already-verified Pattern Lock session
+        Ok(())
+    }
+}
+
+fn build_existing_dedup_sets(
+    conn: &rusqlite::Connection,
+    imk: &[u8; 32],
+) -> (HashSet<String>, HashSet<(String, String, String)>) {
+    let mut otp_keys: HashSet<String> = HashSet::new();
+    let mut pw_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    if let Ok(existing_items) = db::get_all_full_items(conn) {
+        for item in existing_items {
+            if let Some(blob) = item.encrypted_totp_secret.as_ref() {
+                if let Ok(bytes) = crypto::decrypt_field(blob, imk, item.id.as_bytes()) {
+                    let s = String::from_utf8_lossy(&bytes);
+                    if let Ok(cfg) = totp::parse_stored_secret(&s) {
+                        otp_keys.insert(format!("{:?}:{}", cfg.otp_type, cfg.secret));
+                    }
+                }
+            } else if let Some(blob) = item.encrypted_password.as_ref() {
+                if let Ok(bytes) = crypto::decrypt_field(blob, imk, item.id.as_bytes()) {
+                    let pw = String::from_utf8_lossy(&bytes).to_string();
+                    pw_keys.insert((
+                        item.title.trim().to_ascii_lowercase(),
+                        item.account
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase(),
+                        pw,
+                    ));
+                }
+            }
+        }
     }
 
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    (otp_keys, pw_keys)
+}
 
-    // Get all items and decrypt sensitive fields for export
+fn persist_imported_entries(
+    conn: &rusqlite::Connection,
+    imk: &[u8; 32],
+    format: String,
+    entries: Vec<import_export::ImportedEntry>,
+    initial_errors: Vec<String>,
+    skip_duplicates: bool,
+) -> import_export::ImportSummary {
+    let (mut existing_otp_keys, mut existing_pw_keys) = if skip_duplicates {
+        build_existing_dedup_sets(conn, imk)
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
+
+    let mut imported = 0u32;
+    let mut skipped_duplicates = 0u32;
+    let mut errors = initial_errors;
+    let mut failed = errors.len() as u32;
+
+    for entry in entries {
+        if skip_duplicates {
+            if let Some(uri) = entry.otp_uri.as_deref() {
+                if let Ok(cfg) = totp::parse_stored_secret(uri) {
+                    let key = format!("{:?}:{}", cfg.otp_type, cfg.secret);
+                    if existing_otp_keys.contains(&key) {
+                        skipped_duplicates += 1;
+                        continue;
+                    }
+                    existing_otp_keys.insert(key);
+                }
+            } else if let Some(pw) = entry.password.as_deref() {
+                let key = (
+                    entry.title.trim().to_ascii_lowercase(),
+                    entry
+                        .account
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase(),
+                    pw.to_string(),
+                );
+                if existing_pw_keys.contains(&key) {
+                    skipped_duplicates += 1;
+                    continue;
+                }
+                existing_pw_keys.insert(key);
+            }
+        }
+
+        let label_id = entry
+            .label_name
+            .as_deref()
+            .and_then(|name| db::find_or_create_label_by_name(conn, name).ok());
+
+        let payload = db::ItemPayload {
+            title: entry.title.clone(),
+            account: entry.account.clone(),
+            password: entry
+                .password
+                .clone()
+                .map(db::SecretField::Set)
+                .unwrap_or(db::SecretField::Clear),
+            totp_secret: entry
+                .otp_uri
+                .clone()
+                .map(db::SecretField::Set)
+                .unwrap_or(db::SecretField::Clear),
+            label_id,
+        };
+
+        match db::insert_item(conn, &payload, imk) {
+            Ok(_) => imported += 1,
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("'{}': {}", entry.title, e));
+            }
+        }
+    }
+
+    import_export::ImportSummary {
+        format,
+        imported,
+        skipped_duplicates,
+        failed,
+        errors,
+    }
+}
+
+fn build_encrypted_magpie_bytes(state: &Arc<AppState>, password: &str) -> Result<Vec<u8>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
     let items = db::get_all_full_items(&conn).map_err(|e| e.to_string())?;
 
     let export_items: Vec<ExportItem> = items
@@ -402,7 +770,6 @@ pub async fn export_vault(
         .collect();
 
     let labels = db::get_all_labels(&conn).unwrap_or_default();
-
     let export_data = ExportData {
         version: 2,
         exported_at: chrono::Utc::now().timestamp_millis(),
@@ -411,45 +778,28 @@ pub async fn export_vault(
     };
 
     let json = serde_json::to_vec(&export_data).map_err(|e| e.to_string())?;
-    let encrypted = crypto::encrypt_export(&json, &password).map_err(|e| e.to_string())?;
-
-    std::fs::write(&file_path, &encrypted).map_err(|e| e.to_string())?;
-
-    Ok(())
+    crypto::encrypt_export(&json, password).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn import_vault(
-    window: tauri::Window,
-    state: State<'_, Arc<AppState>>,
-    file_path: String,
-    password: String,
+fn import_magpie_bytes_internal(
+    state: &Arc<AppState>,
+    file_bytes: &[u8],
+    password: &str,
 ) -> Result<u32, String> {
-    match auth::verify_user(window).await {
-        Ok(true) => {}
-        Ok(false) => return Err("Authentication denied".into()),
-        Err(e) => return Err(format!("Authentication error: {}", e)),
-    }
-
-    let file_bytes = std::fs::read(&file_path).map_err(|e| e.to_string())?;
-    let decrypted = crypto::decrypt_import(&file_bytes, &password).map_err(|e| e.to_string())?;
-
+    let decrypted = crypto::decrypt_import(file_bytes, password).map_err(|e| e.to_string())?;
     let export_data: ExportData =
         serde_json::from_slice(&decrypted).map_err(|e| format!("Invalid backup format: {}", e))?;
 
     let conn = state.db.lock().map_err(|e| e.to_string())?;
 
-    // Import labels (if present in version 2 format)
     if export_data.version >= 2 {
         for label in export_data.labels {
-            // Check if label already exists
             let stmt = conn.query_row(
                 "SELECT id FROM labels WHERE id = ?1",
                 rusqlite::params![label.id],
                 |_| Ok(()),
             );
             if stmt.is_err() {
-                // Not found, insert straight into raw DB to preserve the UUID instead of generating new ones
                 let _ = conn.execute(
                     "INSERT INTO labels (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![label.id, label.name, label.color, label.created_at],
@@ -459,7 +809,6 @@ pub async fn import_vault(
     }
 
     let mut count = 0u32;
-
     for item in &export_data.items {
         let payload = db::ItemPayload {
             title: item.title.clone(),
@@ -483,26 +832,242 @@ pub async fn import_vault(
     Ok(count)
 }
 
+fn build_otp_uris_text(state: &Arc<AppState>) -> Result<ExportTextResponse, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let items = db::get_all_full_items(&conn).map_err(|e| e.to_string())?;
+
+    let mut lines = Vec::new();
+    for item in &items {
+        let Some(blob) = item.encrypted_totp_secret.as_ref() else {
+            continue;
+        };
+        if let Ok(bytes) = crypto::decrypt_field(blob, &state.imk, item.id.as_bytes()) {
+            let raw = String::from_utf8_lossy(&bytes);
+            if let Ok(cfg) = totp::parse_stored_secret(&raw) {
+                lines.push(cfg.to_uri(Some(&item.title), item.account.as_deref()));
+            }
+        }
+    }
+
+    let count = lines.len() as u32;
+    Ok(ExportTextResponse {
+        content: lines.join("\n"),
+        count,
+    })
+}
+
+#[tauri::command]
+pub fn import_migration_entries(
+    state: State<'_, Arc<AppState>>,
+    entries: Vec<MigrationImportItem>,
+    skip_duplicates: Option<bool>,
+) -> Result<import_export::ImportSummary, String> {
+    state.session.require_unlocked()?;
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let do_dedup = skip_duplicates.unwrap_or(true);
+
+    let (mut existing_otp_keys, _) = if do_dedup {
+        build_existing_dedup_sets(&conn, &state.imk)
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
+
+    let mut imported = 0u32;
+    let mut skipped_duplicates = 0u32;
+    let mut failed = 0u32;
+    let mut errors = Vec::new();
+
+    for entry in entries {
+        let cfg = match totp::parse_stored_secret(&entry.otp_uri) {
+            Ok(c) => c,
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("'{}': {}", entry.title, e));
+                continue;
+            }
+        };
+
+        let key = format!("{:?}:{}", cfg.otp_type, cfg.secret);
+        if do_dedup && existing_otp_keys.contains(&key) {
+            skipped_duplicates += 1;
+            continue;
+        }
+        existing_otp_keys.insert(key);
+
+        let normalized_uri = cfg.to_uri(Some(&entry.title), entry.account.as_deref());
+        let payload = db::ItemPayload {
+            title: entry.title.clone(),
+            account: entry.account.clone(),
+            password: db::SecretField::Clear,
+            totp_secret: db::SecretField::Set(normalized_uri),
+            label_id: entry.label_id.clone(),
+        };
+
+        match db::insert_item(&conn, &payload, &state.imk) {
+            Ok(_) => imported += 1,
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("'{}': {}", entry.title, e));
+            }
+        }
+    }
+
+    Ok(import_export::ImportSummary {
+        format: "Google Authenticator Migration".into(),
+        imported,
+        skipped_duplicates,
+        failed,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub async fn import_external_file(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+    skip_duplicates: Option<bool>,
+) -> Result<import_export::ImportSummary, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    let content = std::fs::read_to_string(&file_path)
+        .map_err(|e| format!("Failed to read file as UTF-8 text: {}", e))?;
+    let batch = import_export::parse_external_import_content(&content, Some(&file_path))?;
+
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(persist_imported_entries(
+        &conn,
+        &state.imk,
+        batch.format,
+        batch.entries,
+        batch.errors,
+        skip_duplicates.unwrap_or(true),
+    ))
+}
+
+/// Cross-platform text import (works with Android SAF content:// via plugin-fs)
+#[tauri::command]
+pub async fn import_external_text(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    content: String,
+    file_hint: Option<String>,
+    skip_duplicates: Option<bool>,
+) -> Result<import_export::ImportSummary, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    let batch = import_export::parse_external_import_content(&content, file_hint.as_deref())?;
+
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(persist_imported_entries(
+        &conn,
+        &state.imk,
+        batch.format,
+        batch.entries,
+        batch.errors,
+        skip_duplicates.unwrap_or(true),
+    ))
+}
+
+#[tauri::command]
+pub async fn export_otp_uris(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+) -> Result<u32, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    let exported = build_otp_uris_text(&state)?;
+    std::fs::write(&file_path, exported.content).map_err(|e| e.to_string())?;
+    Ok(exported.count)
+}
+
+/// Cross-platform OTP URI text export (frontend writes via plugin-fs on Android)
+#[tauri::command]
+pub async fn export_otp_uris_text(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ExportTextResponse, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    build_otp_uris_text(&state)
+}
+
+#[tauri::command]
+pub async fn export_vault(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    password: String,
+    file_path: String,
+) -> Result<(), String> {
+    require_export_import_auth(&app, window, &state).await?;
+    let encrypted = build_encrypted_magpie_bytes(&state, &password)?;
+    std::fs::write(&file_path, &encrypted).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Cross-platform encrypted .magpie export returning bytes for plugin-fs save
+#[tauri::command]
+pub async fn export_vault_bytes(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> Result<Vec<u8>, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    build_encrypted_magpie_bytes(&state, &password)
+}
+
+#[tauri::command]
+pub async fn import_vault(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+    password: String,
+) -> Result<u32, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    let file_bytes = std::fs::read(&file_path).map_err(|e| e.to_string())?;
+    import_magpie_bytes_internal(&state, &file_bytes, &password)
+}
+
+/// Cross-platform encrypted .magpie import from raw bytes read by plugin-fs
+#[tauri::command]
+pub async fn import_vault_bytes(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    file_bytes: Vec<u8>,
+    password: String,
+) -> Result<u32, String> {
+    require_export_import_auth(&app, window, &state).await?;
+    import_magpie_bytes_internal(&state, &file_bytes, &password)
+}
+
 // ============================================================
-// Window Controls (Tauri V2 JS Proxy Bypass)
+// Window Controls, Tray & Global Shortcuts (Desktop vs Mobile)
 // ============================================================
 
 #[tauri::command]
-pub fn minimize_window(window: tauri::Window) {
+pub fn minimize_window(#[allow(unused_variables)] window: tauri::Window) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Err(e) = window.minimize() {
         eprintln!("Failed to minimize window: {}", e);
     }
 }
 
 #[tauri::command]
-pub fn close_window(window: tauri::Window) {
+pub fn close_window(#[allow(unused_variables)] window: tauri::Window) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Err(e) = window.close() {
         eprintln!("Failed to close window: {}", e);
     }
 }
 
 #[tauri::command]
-pub fn hide_window(window: tauri::Window) {
+pub fn hide_window(#[allow(unused_variables)] window: tauri::Window) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Err(e) = window.hide() {
         eprintln!("Failed to hide window: {}", e);
     }
@@ -513,67 +1078,69 @@ pub fn exit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-// ============================================================
-// Global Shortcuts
-// ============================================================
-
 #[tauri::command]
-pub fn toggle_window_visibility(app: tauri::AppHandle) {
-    use tauri::Manager;
-    if let Some(window) = app.get_webview_window("main") {
-        match window.is_visible() {
-            Ok(false) => {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            Ok(true) => {
-                // If it is visible but minimized, unminimize it
-                if let Ok(true) = window.is_minimized() {
+pub fn toggle_window_visibility(#[allow(unused_variables)] app: tauri::AppHandle) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("main") {
+            match window.is_visible() {
+                Ok(false) => {
                     let _ = window.unminimize();
+                    let _ = window.show();
                     let _ = window.set_focus();
-                } else if let Ok(false) = window.is_focused() {
-                    // Visible and not minimized, but not focused -> bring to front
-                    let _ = window.set_focus();
-                } else {
-                    // It is visible, not minimized, and focused -> hide it
-                    let _ = window.hide();
                 }
+                Ok(true) => {
+                    if let Ok(true) = window.is_minimized() {
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    } else if let Ok(false) = window.is_focused() {
+                        let _ = window.set_focus();
+                    } else {
+                        let _ = window.hide();
+                    }
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
     }
 }
 
 #[tauri::command]
-pub fn register_global_shortcut(app: tauri::AppHandle, shortcut: String) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+pub fn register_global_shortcut(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+    #[allow(unused_variables)] shortcut: String,
+) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-    // Unregister all existing shortcuts
-    let _ = app.global_shortcut().unregister_all();
+        let _ = app.global_shortcut().unregister_all();
 
-    if shortcut.is_empty() {
-        return Ok(());
-    }
-
-    let parsed_shortcut = match shortcut.parse::<Shortcut>() {
-        Ok(s) => s,
-        Err(_) => {
-            return Err(format!("Invalid shortcut format: {}", shortcut));
+        if shortcut.is_empty() {
+            return Ok(());
         }
-    };
 
-    app.global_shortcut()
-        .on_shortcut(parsed_shortcut, move |app, _shortcut, event| {
-            if event.state() == ShortcutState::Pressed {
-                toggle_window_visibility(app.clone());
+        let parsed_shortcut = match shortcut.parse::<Shortcut>() {
+            Ok(s) => s,
+            Err(_) => {
+                return Err(format!("Invalid shortcut format: {}", shortcut));
             }
-        })
-        .map_err(|e| e.to_string())?;
+        };
+
+        app.global_shortcut()
+            .on_shortcut(parsed_shortcut, move |app, _shortcut, event| {
+                if event.state() == ShortcutState::Pressed {
+                    toggle_window_visibility(app.clone());
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
 
     Ok(())
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 pub fn sync_lock_state(
     lock_i: tauri::State<'_, tauri::menu::MenuItem<tauri::Wry>>,
@@ -587,6 +1154,14 @@ pub fn sync_lock_state(
     } else {
         let _ = lock_i.set_text("立刻锁定 (Lock)");
         let _ = lock_i.set_enabled(true);
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub fn sync_lock_state(state: State<'_, Arc<AppState>>, is_locked: bool) {
+    if is_locked {
+        state.session.lock();
     }
 }
 
@@ -609,5 +1184,90 @@ mod tests {
 
         assert!(err.contains("Too many failed attempts"));
         assert!(session.require_unlocked().is_err());
+    }
+
+    #[test]
+    fn hotp_counter_increment_persists_in_db() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vault_items (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                account TEXT,
+                encrypted_password BLOB,
+                encrypted_totp_secret BLOB,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                label_id TEXT
+            );
+            CREATE TABLE labels (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let imk = *crypto::generate_imk();
+        let secret_b32 = totp::encode_base32_unpadded(b"12345678901234567890");
+        let id = db::insert_item(
+            &conn,
+            &db::ItemPayload {
+                title: "Corp VPN".into(),
+                account: Some("alice".into()),
+                password: db::SecretField::Clear,
+                totp_secret: db::SecretField::Set(format!(
+                    "otpauth://hotp/Corp:alice?secret={}&counter=0",
+                    secret_b32
+                )),
+                label_id: None,
+            },
+            &imk,
+        )
+        .unwrap();
+
+        let r1 = update_hotp_counter_internal(&conn, &imk, &id, None);
+        assert!(r1.success);
+        assert_eq!(r1.counter, Some(1));
+        assert_eq!(r1.code.as_deref(), Some("287082"));
+
+        let r2 = update_hotp_counter_internal(&conn, &imk, &id, Some(2));
+        assert!(r2.success);
+        assert_eq!(r2.counter, Some(2));
+        assert_eq!(r2.code.as_deref(), Some("359152"));
+    }
+
+    #[test]
+    fn external_import_deduplicates_identical_secrets() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vault_items (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                account TEXT,
+                encrypted_password BLOB,
+                encrypted_totp_secret BLOB,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                label_id TEXT
+            );
+            CREATE TABLE labels (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let imk = *crypto::generate_imk();
+        let uri_list = "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP\notpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP\n";
+        let batch =
+            import_export::parse_external_import_content(uri_list, Some("list.txt")).unwrap();
+        let summary =
+            persist_imported_entries(&conn, &imk, batch.format, batch.entries, batch.errors, true);
+        assert_eq!(summary.imported, 1);
+        assert_eq!(summary.skipped_duplicates, 1);
     }
 }

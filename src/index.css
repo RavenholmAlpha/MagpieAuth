@@ -20,7 +20,7 @@
   --color-danger-text: var(--dang-t);
   --color-success: var(--succ);
   --color-success-text: var(--succ-t);
-  
+
   --color-surface-sunken: var(--surf-sunk);
   --color-pattern-stroke: var(--pat-stroke);
   --color-pattern-glow: var(--pat-glow);
@@ -31,21 +31,26 @@
     --bg: #fafafa;
     --surf: #ffffff;
     --surf-h: #f4f4f5;
-    --bord: #e4e4e7;
-    --bord-sub: #f4f4f5;
+    --bord: #d4d4d8;
+    --bord-sub: #e4e4e7;
     --prim: #0f0f11;
-    --mut: #71717a;
-    --mut-d: #a1a1aa;
+    --mut: #52525b;
+    --mut-d: #71717a;
     --acc: #e4e4e7;
     --acc-h: #d4d4d8;
     --dang: #fee2e2;
     --dang-t: #b91c1c;
     --succ: #dcfce7;
     --succ-t: #15803d;
-    
-    --surf-sunk: rgba(0, 0, 0, 0.04);
-    --pat-stroke: rgba(0, 0, 0, 0.4);
-    --pat-glow: rgba(0, 0, 0, 0.2);
+
+    --surf-sunk: rgba(0, 0, 0, 0.045);
+    --pat-stroke: rgba(15, 15, 17, 0.45);
+    --pat-glow: rgba(15, 15, 17, 0.22);
+    --ring-track: rgba(15, 15, 17, 0.12);
+    --ring-active: rgba(15, 15, 17, 0.78);
+    --ring-urgent: #dc2626;
+    --focus-border: rgba(15, 15, 17, 0.3);
+    --focus-shadow: rgba(15, 15, 17, 0.12);
   }
 
   .dark {
@@ -63,10 +68,15 @@
     --dang-t: #fca5a5;
     --succ: #166534;
     --succ-t: #86efac;
-    
+
     --surf-sunk: rgba(0, 0, 0, 0.3);
     --pat-stroke: rgba(255, 255, 255, 0.5);
     --pat-glow: rgba(255, 255, 255, 0.4);
+    --ring-track: rgba(255, 255, 255, 0.09);
+    --ring-active: rgba(255, 255, 255, 0.72);
+    --ring-urgent: rgba(252, 165, 165, 0.9);
+    --focus-border: rgba(244, 244, 245, 0.24);
+    --focus-shadow: rgba(244, 244, 245, 0.15);
   }
 }
 
@@ -83,7 +93,6 @@ body {
     Roboto,
     sans-serif;
   background-color: var(--color-background);
-  /* Premium dark glowing aura for glass to blur over (dark mode only) */
   background-image: none;
   background-attachment: fixed;
   color: var(--color-primary);
@@ -93,7 +102,7 @@ body {
 }
 
 .dark body {
-  background-image: 
+  background-image:
     radial-gradient(circle at 0% 0%, rgba(255, 255, 255, 0.04) 0%, transparent 40%),
     radial-gradient(circle at 100% 100%, rgba(255, 255, 255, 0.03) 0%, transparent 40%),
     radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.01) 0%, transparent 60%);
@@ -127,15 +136,24 @@ button,
   background: var(--color-accent-hover);
 }
 
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* ============================================================
    Glassmorphism Utilities
    ============================================================ */
 
 .glass {
-  background: rgba(255, 255, 255, 0.65);
+  background: rgba(255, 255, 255, 0.72);
   -webkit-backdrop-filter: blur(16px);
   backdrop-filter: blur(16px);
-  border: 1px solid rgba(0, 0, 0, 0.05);
+  border: 1px solid rgba(0, 0, 0, 0.08);
 }
 
 .dark .glass {
@@ -144,29 +162,29 @@ button,
 }
 
 .glass-strong {
-  background: rgba(245, 245, 245, 0.85);
+  background: rgba(250, 250, 250, 0.92);
   -webkit-backdrop-filter: blur(28px);
   backdrop-filter: blur(28px);
   border: 1px solid rgba(0, 0, 0, 0.1);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
 }
 
 .dark .glass-strong {
-  background: rgba(10, 10, 10, 0.65);
+  background: rgba(10, 10, 10, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
 }
 
 .glass-surface {
-  background: rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.75);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
-  border: 1px solid rgba(0, 0, 0, 0.05);
+  border: 1px solid rgba(0, 0, 0, 0.07);
 }
 
 .dark .glass-surface {
-  background: rgba(26, 26, 26, 0.3);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: rgba(26, 26, 26, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 /* ============================================================
@@ -195,27 +213,6 @@ button,
   }
 }
 
-@keyframes pulse-ring {
-  0% {
-    stroke-dashoffset: 0;
-  }
-  100% {
-    stroke-dashoffset: 283;
-  }
-}
-
-@keyframes shimmer {
-  0% {
-    opacity: 0.5;
-  }
-  50% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0.5;
-  }
-}
-
 .animate-fade-in {
   animation: fadeIn 200ms ease-out forwards;
 }
@@ -225,14 +222,14 @@ button,
 }
 
 /* ============================================================
-   Focus Styles (subtle underline, not harsh box)
+   Focus Styles (theme-aware subtle focus feedback)
    ============================================================ */
 
 input:focus,
 textarea:focus {
   outline: none;
-  border-color: rgba(244, 244, 245, 0.2);
-  box-shadow: 0 1px 0 0 rgba(244, 244, 245, 0.15);
+  border-color: var(--focus-border);
+  box-shadow: 0 1px 0 0 var(--focus-shadow);
 }
 
 /* ============================================================
@@ -253,4 +250,23 @@ textarea:focus {
 
 [data-tauri-drag-region] * {
   -webkit-app-region: no-drag;
+}
+
+/* ============================================================
+   Mobile Safe Area & Android Native Camera Scanner Overlay
+   ============================================================ */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+html.native-scanner-active,
+html.native-scanner-active body,
+html.native-scanner-active #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
 }

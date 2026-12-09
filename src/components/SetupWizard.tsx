@@ -1,9 +1,10 @@
 import { useState, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import { Fingerprint, Grid, ShieldCheck, ArrowRight, AlertCircle } from "lucide-react";
+import { motion } from "framer-motion";
+import { Fingerprint, Grid, ShieldCheck, AlertCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { checkSystemAuthAvailable, verifySystemAuth } from "../lib/tauri-api";
 import { useTheme } from "../hooks/useTheme";
+import { usePlatform } from "../hooks/usePlatform";
 import { PatternSetupDialog } from "./PatternSetupDialog";
 import type { AuthMethod } from "../App";
 
@@ -14,6 +15,7 @@ interface SetupWizardProps {
 export function SetupWizard({ onComplete }: SetupWizardProps) {
   const { t } = useTranslation();
   const { actualTheme } = useTheme();
+  const platform = usePlatform();
   const [systemAuthAvailable, setSystemAuthAvailable] = useState<boolean | null>(null);
   const [showPatternSetup, setShowPatternSetup] = useState(false);
   const [systemVerifying, setSystemVerifying] = useState(false);
@@ -33,10 +35,10 @@ export function SetupWizard({ onComplete }: SetupWizardProps) {
         if (await verifySystemAuth()) {
           onComplete("system");
         } else {
-          setError("Authentication denied");
+          setError(t("lockScreen.authDenied"));
         }
       } catch {
-        setError("Authentication failed");
+        setError(t("lockScreen.authFailed"));
       } finally {
         setSystemVerifying(false);
       }
@@ -57,9 +59,9 @@ export function SetupWizard({ onComplete }: SetupWizardProps) {
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        exit={{ opacity: 0, scale: 1.05 }}
-        transition={{ duration: 0.6, ease: "easeOut" }}
-        className="absolute inset-0 z-[100] flex flex-col bg-background/95 backdrop-blur-3xl overflow-hidden"
+        exit={{ opacity: 0, scale: 1.03 }}
+        transition={{ duration: 0.45, ease: "easeOut" }}
+        className="absolute inset-0 z-[100] flex flex-col bg-background/95 backdrop-blur-3xl overflow-y-auto"
       >
         {/* Background Gradients */}
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
@@ -70,13 +72,12 @@ export function SetupWizard({ onComplete }: SetupWizardProps) {
         <div className="flex-1 flex flex-col items-center justify-center p-6 relative z-10 max-w-sm mx-auto w-full">
           {/* Header */}
           <motion.div
-            initial={{ opacity: 0, y: 20 }}
+            initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.2, duration: 0.5 }}
-            className="flex flex-col items-center text-center mb-10"
+            transition={{ delay: 0.15, duration: 0.4 }}
+            className="flex flex-col items-center text-center mb-8"
           >
-            <div className="w-20 h-20 rounded-2xl glass-strong flex items-center justify-center mb-6 shadow-xl relative overflow-hidden">
-              <div className="absolute inset-0 bg-gradient-to-br from-white/10 to-transparent opacity-50" />
+            <div className="w-20 h-20 rounded-2xl glass-strong flex items-center justify-center mb-5 shadow-xl relative overflow-hidden">
               <img
                 src={actualTheme === "dark" ? "/MPAW.png" : "/MPA.png"}
                 alt="MagpieAuth Logo"
@@ -84,50 +85,60 @@ export function SetupWizard({ onComplete }: SetupWizardProps) {
               />
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-primary mb-2">
-              Welcome to MagpieAuth
+              {t("setupWizard.welcomeTitle")}
             </h1>
-            <p className="text-sm text-muted">
-              Secure your vault. Choose how you want to unlock your data.
+            <p className="text-sm text-muted leading-relaxed">
+              {t("setupWizard.welcomeDesc")}
             </p>
           </motion.div>
 
           {/* Options */}
           <motion.div
-            initial={{ opacity: 0, y: 20 }}
+            initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.3, duration: 0.5 }}
-            className="w-full space-y-4"
+            transition={{ delay: 0.25, duration: 0.4 }}
+            className="w-full space-y-3.5"
           >
             {/* System Auth Option */}
             <button
               onClick={handleSystemSelect}
               disabled={systemAuthAvailable === false || systemVerifying}
-              className={`w-full flex items-start gap-4 p-5 rounded-2xl border text-left transition-all duration-300
+              className={`w-full flex items-start gap-4 p-5 rounded-2xl border text-left transition-all duration-200
                 ${
                   systemAuthAvailable === false
-                    ? "bg-surface/30 border-border-subtle/50 opacity-60 cursor-not-allowed"
-                    : "glass-panel hover:bg-white/[0.04] cursor-pointer hover:shadow-lg hover:-translate-y-0.5"
+                    ? "bg-surface/40 border-border-subtle opacity-60 cursor-not-allowed"
+                    : "glass-surface border-border hover:bg-black/5 dark:hover:bg-white/[0.06] cursor-pointer hover:shadow-lg hover:-translate-y-0.5"
                 }
               `}
             >
               <div
                 className={`p-3 rounded-xl flex-shrink-0 ${
-                  systemAuthAvailable === false ? "bg-surface" : "bg-primary/10 text-primary"
+                  systemAuthAvailable === false ? "bg-surface-sunken text-muted" : "bg-primary/10 text-primary"
                 }`}
               >
                 <Fingerprint className="w-6 h-6" strokeWidth={1.5} />
               </div>
               <div className="flex-1">
-                <h3 className="font-medium text-primary text-sm mb-1 flex items-center gap-2">
-                  System Authentication
+                <h3 className="font-medium text-primary text-sm mb-1 flex items-center gap-2 flex-wrap">
+                  {platform.os === "macos"
+                    ? t("setupWizard.systemAuthTitleMac")
+                    : platform.os === "android"
+                    ? t("setupWizard.systemAuthTitleAndroid")
+                    : t("setupWizard.systemAuthTitle")}
                   {systemAuthAvailable === false && (
-                    <span className="inline-flex items-center gap-1 text-[10px] uppercase font-bold tracking-wider text-danger-text bg-danger/10 px-2 py-0.5 rounded-full">
-                      <AlertCircle className="w-3 h-3" /> Unsupported
+                    <span className="inline-flex items-center gap-1 text-[10px] uppercase font-bold tracking-wider text-danger-text bg-danger/20 px-2 py-0.5 rounded-full">
+                      <AlertCircle className="w-3 h-3" /> {t("setupWizard.unsupported")}
                     </span>
                   )}
                 </h3>
-                <p className="text-xs text-muted-dark leading-relaxed">
-                  {systemVerifying ? "Waiting for system authentication..." : "Use Windows Hello, PIN, or Biometrics. Recommended for max convenience."}
+                <p className="text-xs text-muted leading-relaxed">
+                  {systemVerifying
+                    ? t("setupWizard.systemVerifying")
+                    : platform.os === "macos"
+                    ? t("setupWizard.systemAuthDescMac")
+                    : platform.os === "android"
+                    ? t("setupWizard.systemAuthDescAndroid")
+                    : t("setupWizard.systemAuthDesc")}
                 </p>
               </div>
             </button>
@@ -135,49 +146,42 @@ export function SetupWizard({ onComplete }: SetupWizardProps) {
             {/* Pattern Lock Option */}
             <button
               onClick={handlePatternSelect}
-              className="w-full flex items-start gap-4 p-5 rounded-2xl border glass-panel text-left transition-all duration-300 hover:bg-white/[0.04] cursor-pointer hover:shadow-lg hover:-translate-y-0.5"
+              className="w-full flex items-start gap-4 p-5 rounded-2xl border border-border glass-surface text-left transition-all duration-200 hover:bg-black/5 dark:hover:bg-white/[0.06] cursor-pointer hover:shadow-lg hover:-translate-y-0.5"
             >
               <div className="p-3 rounded-xl bg-primary/10 text-primary flex-shrink-0">
                 <Grid className="w-6 h-6" strokeWidth={1.5} />
               </div>
               <div className="flex-1">
                 <h3 className="font-medium text-primary text-sm mb-1">
-                  Pattern Lock
+                  {t("setupWizard.patternTitle")}
                 </h3>
-                <p className="text-xs text-muted-dark leading-relaxed">
-                  Draw a secure 4x4 pattern. Works across all devices independently.
+                <p className="text-xs text-muted leading-relaxed">
+                  {platform.isMobile
+                    ? t("setupWizard.patternDescMobile")
+                    : t("setupWizard.patternDesc")}
                 </p>
               </div>
             </button>
           </motion.div>
 
           {error && (
-            <p className="mt-4 text-xs text-danger-text">
-              {error}
-            </p>
+            <p className="mt-4 text-xs text-danger-text text-center">{error}</p>
           )}
 
           {/* Footer Security Note */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.6, duration: 0.5 }}
-            className="mt-auto pt-8 pb-4 flex items-center justify-center gap-2 text-muted-dark/60 text-xs"
-          >
-            <ShieldCheck className="w-4 h-4" />
-            <span>Encrypted locally with military-grade AES-GCM</span>
-          </motion.div>
+          <div className="mt-auto pt-8 pb-2 flex items-center justify-center gap-2 text-muted text-xs">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>{t("setupWizard.securityFooter")}</span>
+          </div>
         </div>
       </motion.div>
 
       {/* Embedded Pattern Setup */}
-      {showPatternSetup && (
-        <PatternSetupDialog
-          isOpen={showPatternSetup}
-          onClose={() => setShowPatternSetup(false)}
-          onSetSuccess={handlePatternSetupSuccess}
-        />
-      )}
+      <PatternSetupDialog
+        isOpen={showPatternSetup}
+        onClose={() => setShowPatternSetup(false)}
+        onSetSuccess={handlePatternSetupSuccess}
+      />
     </>
   );
 }

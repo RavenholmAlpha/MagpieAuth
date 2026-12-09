@@ -5,8 +5,22 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+let clipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSensitiveText: string | null = null;
+
 /**
- * Copy text to clipboard and return success status
+ * Get user-configured clipboard auto-clear delay in seconds (0 = disabled, default = 30)
+ */
+export function getClipboardClearSecs(): number {
+  const raw = localStorage.getItem("magpie_clipboard_clear_secs");
+  if (raw === null) return 30;
+  const parsed = parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 30;
+  return parsed;
+}
+
+/**
+ * Copy plain text to clipboard
  */
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
@@ -15,6 +29,46 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Copy sensitive text (password / OTP secret / URI) and schedule automatic clipboard clearing.
+ * Returns the delay in seconds if auto-clear was scheduled (0 if disabled).
+ */
+export async function copySensitiveToClipboard(
+  text: string,
+  overrideSecs?: number
+): Promise<{ copied: boolean; clearInSecs: number }> {
+  const copied = await copyToClipboard(text);
+  if (!copied) {
+    return { copied: false, clearInSecs: 0 };
+  }
+
+  if (clipboardClearTimer) {
+    clearTimeout(clipboardClearTimer);
+    clipboardClearTimer = null;
+  }
+
+  const clearSecs = overrideSecs ?? getClipboardClearSecs();
+  if (clearSecs > 0) {
+    lastSensitiveText = text;
+    clipboardClearTimer = setTimeout(async () => {
+      try {
+        // Only clear if clipboard still holds the sensitive value we wrote
+        const current = await navigator.clipboard.readText().catch(() => null);
+        if (current === null || current === lastSensitiveText) {
+          await navigator.clipboard.writeText("");
+        }
+      } catch {
+        // Best-effort clear
+      } finally {
+        lastSensitiveText = null;
+        clipboardClearTimer = null;
+      }
+    }, clearSecs * 1000);
+  }
+
+  return { copied: true, clearInSecs: clearSecs };
 }
 
 /**
@@ -39,21 +93,6 @@ export function stringToColorClass(str: string): string {
 }
 
 /**
- * Generate a consistent color from a string (for avatars) - legacy
- */
-export function stringToColor(str: string): string {
-  const colors = [
-    "#3F3F46", "#52525B", "#44403C", "#57534E",
-    "#292524", "#1C1917", "#27272A", "#404040",
-  ];
-  let hash = 0;
-  for (let i = 0; i < str.length; i++) {
-    hash = str.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  return colors[Math.abs(hash) % colors.length];
-}
-
-/**
  * Get the first letter of a string for avatar display
  */
 export function getInitial(str: string): string {
@@ -61,11 +100,12 @@ export function getInitial(str: string): string {
 }
 
 /**
- * Format a timestamp to human readable date
+ * Format a timestamp to human readable date respecting current UI language
  */
-export function formatDate(timestamp: number): string {
+export function formatDate(timestamp: number, language?: string): string {
   const date = new Date(timestamp);
-  return date.toLocaleDateString("zh-CN", {
+  const locale = language?.startsWith("zh") ? "zh-CN" : "en-US";
+  return date.toLocaleDateString(locale, {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -99,7 +139,6 @@ export function generatePassword(length: number = 20): string {
   const pick = (chars: string): string => chars[randomInt(chars.length)];
 
   let password = "";
-  // Ensure at least one of each category
   password += pick(upper);
   password += pick(lower);
   password += pick(digits);

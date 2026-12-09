@@ -175,12 +175,22 @@ class MagpieAPI {
   }
 
   /**
-   * Get the current TOTP code for a vault item.
+   * Get the current OTP code for a vault item (TOTP / HOTP / Steam).
    * @param {string} id - Item ID
-   * @returns {Promise<{code: string, remaining: number}>}
+   * @returns {Promise<{success: boolean, code?: string, remaining?: number, step?: number, validUntil?: number, otpType?: string, digits?: number, algorithm?: string, counter?: number, nextCode?: string, error?: string}>}
    */
   async getTotpCode(id) {
     return this._json(`/api/vault/items/${encodeURIComponent(id)}/totp`);
+  }
+
+  /**
+   * Advance HOTP counter and return the next OTP code.
+   * @param {string} id - Item ID
+   */
+  async nextHotpCode(id) {
+    return this._json(`/api/vault/items/${encodeURIComponent(id)}/totp/next`, {
+      method: 'POST',
+    });
   }
 
   /**

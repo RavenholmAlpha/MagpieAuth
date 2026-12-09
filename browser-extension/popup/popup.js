@@ -24,9 +24,11 @@ const views = {
 };
 
 const els = {
-  btnLaunch: document.getElementById('btn-launch'),
   btnRetry: document.getElementById('btn-retry'),
+  btnRetryLocked: document.getElementById('btn-retry-locked'),
   btnThemeToggle: document.getElementById('btn-theme-toggle'),
+  patternContainer: document.getElementById('pattern-lock-container'),
+  noPatternNotice: document.getElementById('no-pattern-notice'),
   patternCanvas: document.getElementById('pattern-canvas'),
   patternError: document.getElementById('pattern-error'),
   searchInput: document.getElementById('search-input'),
@@ -41,6 +43,8 @@ const els = {
 // ── App State ───────────────────────────────────────────────────────
 let currentState = State.CONNECTING;
 let patternLock = null;
+let hasPatternConfigured = true;
+let activeTabHostKeyword = '';
 let vaultData = [];
 let expandedItemId = null;
 let searchDebounceTimer = null;
@@ -89,29 +93,25 @@ async function checkStatus() {
   try {
     const status = await magpieAPI.getStatus();
 
-    if (status.locked) {
-      // Check if we already have a valid token
-      const hasToken = await magpieAPI.hasToken();
-      if (hasToken) {
-        // Token exists, try to load vault to verify it's still valid
-        try {
-          await magpieAPI.getVaultItems();
-          setState(State.READY);
-        } catch (e) {
-          // Token invalid, show lock screen
-          setState(State.LOCKED);
-        }
-      } else {
+    const isLocked = typeof status.locked === 'boolean' ? status.locked : !status.unlocked;
+    hasPatternConfigured = status.hasPattern !== false;
+
+    const hasToken = await magpieAPI.hasToken();
+    if (!isLocked && hasToken) {
+      try {
+        await magpieAPI.getVaultItems();
+        setState(State.READY);
+      } catch (e) {
         setState(State.LOCKED);
       }
     } else {
-      setState(State.READY);
+      setState(State.LOCKED);
     }
 
     // Notify service worker of status
     chrome.runtime.sendMessage({
       type: 'UPDATE_BADGE',
-      status: status.locked ? 'locked' : 'online',
+      status: isLocked ? 'locked' : 'online',
     }).catch(() => {});
 
   } catch (err) {
@@ -131,9 +131,19 @@ async function checkStatus() {
 function initPatternLock() {
   if (patternLock) {
     patternLock.destroy();
+    patternLock = null;
   }
 
   els.patternError.style.display = 'none';
+
+  if (!hasPatternConfigured) {
+    if (els.patternContainer) els.patternContainer.style.display = 'none';
+    if (els.noPatternNotice) els.noPatternNotice.style.display = 'block';
+    return;
+  }
+
+  if (els.patternContainer) els.patternContainer.style.display = 'block';
+  if (els.noPatternNotice) els.noPatternNotice.style.display = 'none';
 
   patternLock = new PatternLock(els.patternCanvas, {
     gridSize: 4,
@@ -187,6 +197,34 @@ async function handlePatternComplete(pattern) {
 
 // ── Vault Items ─────────────────────────────────────────────────────
 
+async function detectActiveSiteKeyword() {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const urlStr = tabs?.[0]?.url;
+    if (!urlStr || !/^https?:\/\//i.test(urlStr)) {
+      activeTabHostKeyword = '';
+      return;
+    }
+    const host = new URL(urlStr).hostname.toLowerCase().replace(/^www\./, '');
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length >= 2) {
+      const candidate = parts[parts.length - 2];
+      activeTabHostKeyword = candidate.length >= 3 ? candidate : host;
+    } else {
+      activeTabHostKeyword = host;
+    }
+  } catch {
+    activeTabHostKeyword = '';
+  }
+}
+
+function itemMatchesCurrentSite(item) {
+  if (!activeTabHostKeyword) return false;
+  const title = (item.name || item.title || '').toLowerCase();
+  const account = (item.username || item.account || '').toLowerCase();
+  return title.includes(activeTabHostKeyword) || account.includes(activeTabHostKeyword);
+}
+
 /**
  * Load all vault items from the API.
  */
@@ -196,6 +234,7 @@ async function loadVaultItems() {
   els.vaultEmpty.style.display = 'none';
 
   try {
+    await detectActiveSiteKeyword();
     vaultData = await magpieAPI.getVaultItems();
     renderVaultItems(vaultData);
   } catch (err) {
@@ -210,7 +249,7 @@ async function loadVaultItems() {
 }
 
 /**
- * Render the vault items list.
+ * Render the vault items list (sorting current-site matches to the top).
  * @param {Array} items
  */
 function renderVaultItems(items) {
@@ -223,14 +262,19 @@ function renderVaultItems(items) {
     return;
   }
 
+  const sorted = [...items].sort((a, b) => {
+    const am = itemMatchesCurrentSite(a) ? 1 : 0;
+    const bm = itemMatchesCurrentSite(b) ? 1 : 0;
+    return bm - am;
+  });
+
   els.vaultItems.style.display = 'block';
   els.vaultEmpty.style.display = 'none';
   els.vaultItems.innerHTML = '';
 
-  items.forEach((item, index) => {
-    const el = createVaultItemElement(item);
-    // Stagger animation
-    el.style.animationDelay = `${index * 30}ms`;
+  sorted.forEach((item, index) => {
+    const el = createVaultItemElement(item, itemMatchesCurrentSite(item));
+    el.style.animationDelay = `${Math.min(index * 25, 200)}ms`;
     els.vaultItems.appendChild(el);
   });
 }
@@ -238,19 +282,21 @@ function renderVaultItems(items) {
 /**
  * Create a vault item card element.
  */
-function createVaultItemElement(item) {
+function createVaultItemElement(item, isCurrentSite = false) {
   const div = document.createElement('div');
   div.className = 'vault-item';
   div.dataset.itemId = item.id;
-  div.style.animation = 'fadeIn 300ms ease forwards';
+  div.style.animation = 'fadeIn 250ms ease forwards';
   div.style.opacity = '0';
 
-  // Get first letter for icon
   const initial = (item.name || item.title || '?')[0];
 
-  // Label dot HTML
   const labelDot = item.labelColor
     ? `<span class="label-dot" style="background: ${escapeHtml(item.labelColor)}"></span>`
+    : '';
+
+  const siteBadge = isCurrentSite
+    ? `<span class="site-match-badge">This Site</span>`
     : '';
 
   div.innerHTML = `
@@ -262,6 +308,7 @@ function createVaultItemElement(item) {
         <div class="vault-item-name">
           ${escapeHtml(item.name || item.title || 'Untitled')}
           ${labelDot}
+          ${siteBadge}
         </div>
         <div class="vault-item-account">${escapeHtml(item.username || item.account || '')}</div>
       </div>
@@ -339,25 +386,27 @@ function buildDetailsHTML(item) {
     `;
   }
 
-  // Password row
-  html += `
-    <div class="detail-row">
-      <span class="detail-label">Password</span>
-      <div class="detail-value">
-        <span class="password-display password-dots" data-item-id="${escapeHtml(item.id)}">••••••••</span>
-        <button class="btn-reveal" data-item-id="${escapeHtml(item.id)}" title="Reveal password">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
-          </svg>
-        </button>
-        <button class="btn-copy btn-copy-password" data-item-id="${escapeHtml(item.id)}" title="Copy password">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-          </svg>
-        </button>
+  // Password row (only rendered when item actually stores a password)
+  if (item.hasPassword !== false) {
+    html += `
+      <div class="detail-row">
+        <span class="detail-label">Password</span>
+        <div class="detail-value">
+          <span class="password-display password-dots" data-item-id="${escapeHtml(item.id)}">••••••••</span>
+          <button class="btn-reveal" data-item-id="${escapeHtml(item.id)}" title="Reveal password">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+          <button class="btn-copy btn-copy-password" data-item-id="${escapeHtml(item.id)}" title="Copy password">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+          </button>
+        </div>
       </div>
-    </div>
-  `;
+    `;
+  }
 
   // TOTP row (placeholder, filled by loadTotpCode)
   if (hasTotp) {
@@ -459,13 +508,32 @@ async function copyPassword(itemId, btn) {
   }
 }
 
-// ── TOTP ────────────────────────────────────────────────────────────
+// ── OTP (TOTP / HOTP / Steam) ───────────────────────────────────────
 
-const TOTP_PERIOD = 30; // seconds
 const TOTP_ARC_CIRCUMFERENCE = 2 * Math.PI * 13; // radius = 13
+let otpStates = {}; // itemId -> { code, nextCode, otpType, step, validUntil, counter, algorithm, digits, fetching }
+
+function formatOtpCode(code, otpType) {
+  if (!code) return '------';
+  if (otpType === 'steam' || /[^0-9]/.test(code)) return code;
+  switch (code.length) {
+    case 6:
+      return `${code.slice(0, 3)} ${code.slice(3)}`;
+    case 7:
+      return `${code.slice(0, 3)} ${code.slice(3)}`;
+    case 8:
+      return `${code.slice(0, 4)} ${code.slice(4)}`;
+    case 9:
+      return `${code.slice(0, 3)} ${code.slice(3, 6)} ${code.slice(6)}`;
+    case 10:
+      return `${code.slice(0, 5)} ${code.slice(5)}`;
+    default:
+      return code;
+  }
+}
 
 /**
- * Load and display TOTP code for an item.
+ * Load and display OTP code for an item.
  */
 async function loadTotpCode(itemId, container) {
   const totpEl = container.querySelector(`#totp-display-${itemId}`);
@@ -473,53 +541,112 @@ async function loadTotpCode(itemId, container) {
 
   try {
     const result = await magpieAPI.getTotpCode(itemId);
-    const code = result.code || '------';
-    const remaining = result.remaining || 30;
+    if (!result.success || !result.code) {
+      totpEl.innerHTML = `<span class="totp-error">${escapeHtml(result.error || 'OTP unavailable')}</span>`;
+      return;
+    }
 
-    renderTotpDisplay(totpEl, itemId, code, remaining);
+    const step = result.step && result.step > 0 ? result.step : 30;
+    const otpType = result.otpType || 'totp';
+    const validUntil =
+      result.validUntil ||
+      (otpType !== 'hotp' && typeof result.remaining === 'number'
+        ? Date.now() + result.remaining * 1000
+        : null);
 
-    // Start auto-refresh interval
-    startTotpRefresh(itemId, container);
+    otpStates[itemId] = {
+      code: result.code,
+      nextCode: result.nextCode || null,
+      otpType,
+      step,
+      validUntil,
+      counter: typeof result.counter === 'number' ? result.counter : 0,
+      algorithm: result.algorithm || 'SHA1',
+      digits: result.digits || result.code.length,
+      fetching: false,
+    };
+
+    renderTotpDisplay(totpEl, itemId, otpStates[itemId], container);
+
+    if (otpType !== 'hotp') {
+      startTotpRefresh(itemId, container);
+    } else {
+      cleanupTotpInterval(itemId);
+    }
   } catch (err) {
-    totpEl.innerHTML = '<span style="color: var(--text-tertiary); font-size: 12px;">TOTP unavailable</span>';
+    totpEl.innerHTML = '<span class="totp-error">OTP unavailable</span>';
   }
 }
 
 /**
- * Render the TOTP display with code and arc timer.
+ * Render the OTP display with code, dynamic period arc timer (or HOTP Next button), and badges.
  */
-function renderTotpDisplay(container, itemId, code, remaining) {
-  const fraction = remaining / TOTP_PERIOD;
-  const dashOffset = TOTP_ARC_CIRCUMFERENCE * (1 - fraction);
-  const isUrgent = remaining <= 5;
+function renderTotpDisplay(container, itemId, state, detailsContainer) {
+  const formattedCode = formatOtpCode(state.code, state.otpType);
+  const isHotp = state.otpType === 'hotp';
+  const period = state.step || 30;
 
-  // Format code with space in middle (e.g., "123 456")
-  const formattedCode = code.length === 6
-    ? `${code.slice(0, 3)} ${code.slice(3)}`
-    : code;
+  let remaining = period;
+  let fraction = 1;
+  let isUrgent = false;
+  if (!isHotp && state.validUntil) {
+    const remMs = Math.max(0, state.validUntil - Date.now());
+    remaining = Math.max(0, Math.ceil(remMs / 1000));
+    fraction = Math.max(0, Math.min(1, remMs / (period * 1000)));
+    const urgentThreshold = Math.min(5, Math.max(2, Math.floor(period / 6)));
+    isUrgent = remaining <= urgentThreshold;
+  }
+
+  const dashOffset = TOTP_ARC_CIRCUMFERENCE * (1 - fraction);
+  const badges = [];
+  if (state.otpType === 'steam') badges.push('STEAM');
+  else if (isHotp) badges.push(`HOTP #${state.counter}`);
+  if (state.otpType !== 'steam' && state.algorithm && state.algorithm !== 'SHA1') {
+    badges.push(state.algorithm);
+  }
+  if (state.otpType === 'totp' && period !== 30) badges.push(`${period}s`);
+
+  const badgeHtml = badges.length
+    ? `<div class="totp-badges">${badges.map((b) => `<span class="totp-badge">${escapeHtml(b)}</span>`).join('')}</div>`
+    : '';
+
+  const nextHtml =
+    !isHotp && isUrgent && state.nextCode
+      ? `<button class="totp-next-chip" data-copy="${escapeHtml(state.nextCode)}" title="Copy next code">Next: ${escapeHtml(formatOtpCode(state.nextCode, state.otpType))}</button>`
+      : '';
+
+  const controlHtml = isHotp
+    ? `<button class="btn-hotp-next" data-item-id="${escapeHtml(itemId)}" title="Generate next HOTP code">Next</button>`
+    : `<div class="totp-timer">
+        <svg width="32" height="32" viewBox="0 0 32 32">
+          <circle class="totp-arc-bg" cx="16" cy="16" r="13"/>
+          <circle
+            class="totp-arc ${isUrgent ? 'urgent' : ''}"
+            cx="16" cy="16" r="13"
+            stroke-dasharray="${TOTP_ARC_CIRCUMFERENCE}"
+            stroke-dashoffset="${dashOffset}"
+          />
+        </svg>
+        <span class="totp-seconds">${remaining}</span>
+      </div>`;
+
+  const codeClass = state.code.length >= 8 ? 'totp-code compact' : 'totp-code';
 
   container.innerHTML = `
-    <span class="totp-code">${escapeHtml(formattedCode)}</span>
-    <div class="totp-timer">
-      <svg width="32" height="32" viewBox="0 0 32 32">
-        <circle class="totp-arc-bg" cx="16" cy="16" r="13"/>
-        <circle 
-          class="totp-arc ${isUrgent ? 'urgent' : ''}" 
-          cx="16" cy="16" r="13"
-          stroke-dasharray="${TOTP_ARC_CIRCUMFERENCE}"
-          stroke-dashoffset="${dashOffset}"
-        />
-      </svg>
-      <span class="totp-seconds">${remaining}</span>
+    <div class="totp-wrapper">
+      <div class="totp-main-line">
+        <span class="${codeClass}">${escapeHtml(formattedCode)}</span>
+        ${controlHtml}
+        <button class="btn-copy btn-copy-totp" data-copy="${escapeHtml(state.code)}" title="Copy OTP code">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+        </button>
+      </div>
+      ${badgeHtml || nextHtml ? `<div class="totp-meta-line">${badgeHtml}${nextHtml}</div>` : ''}
     </div>
-    <button class="btn-copy btn-copy-totp" data-copy="${escapeHtml(code)}" title="Copy TOTP code">
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-      </svg>
-    </button>
   `;
 
-  // Attach copy listener for TOTP
   const copyBtn = container.querySelector('.btn-copy-totp');
   if (copyBtn) {
     copyBtn.addEventListener('click', (e) => {
@@ -527,45 +654,83 @@ function renderTotpDisplay(container, itemId, code, remaining) {
       copyToClipboard(copyBtn.dataset.copy, copyBtn);
     });
   }
+
+  const nextChip = container.querySelector('.totp-next-chip');
+  if (nextChip) {
+    nextChip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyToClipboard(nextChip.dataset.copy, nextChip);
+    });
+  }
+
+  const hotpBtn = container.querySelector('.btn-hotp-next');
+  if (hotpBtn) {
+    hotpBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      hotpBtn.disabled = true;
+      try {
+        const nextRes = await magpieAPI.nextHotpCode(itemId);
+        if (nextRes.success && nextRes.code) {
+          otpStates[itemId] = {
+            ...state,
+            code: nextRes.code,
+            counter: typeof nextRes.counter === 'number' ? nextRes.counter : state.counter + 1,
+          };
+          renderTotpDisplay(container, itemId, otpStates[itemId], detailsContainer);
+        } else {
+          showToast(nextRes.error || 'Failed to advance HOTP');
+        }
+      } catch {
+        showToast('Failed to advance HOTP');
+      }
+    });
+  }
 }
 
 /**
- * Start auto-refresh interval for TOTP display.
- * Refreshes every second to update the arc and remaining time.
+ * Local countdown ticker for TOTP/Steam: updates UI smoothly and only fetches
+ * from the desktop backend when the current period expires (no 1Hz polling).
  */
 function startTotpRefresh(itemId, detailsContainer) {
   cleanupTotpInterval(itemId);
 
   totpIntervals[itemId] = setInterval(async () => {
-    // Check if item is still expanded
     if (expandedItemId !== itemId) {
       cleanupTotpInterval(itemId);
       return;
     }
 
     const totpEl = detailsContainer.querySelector(`#totp-display-${itemId}`);
-    if (!totpEl) {
+    const state = otpStates[itemId];
+    if (!totpEl || !state || state.otpType === 'hotp') {
       cleanupTotpInterval(itemId);
       return;
     }
 
-    try {
-      const result = await magpieAPI.getTotpCode(itemId);
-      renderTotpDisplay(totpEl, itemId, result.code || '------', result.remaining || 30);
-    } catch (err) {
-      // Silently fail, will retry next interval
+    const now = Date.now();
+    if (!state.validUntil || now >= state.validUntil) {
+      if (state.fetching) return;
+      state.fetching = true;
+      try {
+        await loadTotpCode(itemId, detailsContainer);
+      } finally {
+        if (otpStates[itemId]) otpStates[itemId].fetching = false;
+      }
+    } else {
+      renderTotpDisplay(totpEl, itemId, state, detailsContainer);
     }
-  }, 1000);
+  }, 500);
 }
 
 /**
- * Clean up TOTP refresh interval for an item.
+ * Clean up OTP refresh interval and state for an item.
  */
 function cleanupTotpInterval(itemId) {
   if (totpIntervals[itemId]) {
     clearInterval(totpIntervals[itemId]);
     delete totpIntervals[itemId];
   }
+  delete otpStates[itemId];
 }
 
 // ── Search ──────────────────────────────────────────────────────────
@@ -651,7 +816,8 @@ function startStatusPolling() {
 
     try {
       const status = await magpieAPI.getStatus();
-      if (status.locked && currentState === State.READY) {
+      const isLocked = typeof status.locked === 'boolean' ? status.locked : !status.unlocked;
+      if (isLocked && currentState === State.READY) {
         // App was locked externally
         setState(State.LOCKED);
       }
@@ -684,21 +850,18 @@ function escapeHtml(str) {
 
 // ── Event Listeners ─────────────────────────────────────────────────
 
-// Offline actions
-els.btnLaunch.addEventListener('click', async () => {
-  try {
-    await chrome.runtime.sendMessage({ type: 'LAUNCH_APP' });
-    showToast('Launching MagpieAuth...');
-    // Wait a moment then retry connection
-    setTimeout(() => checkStatus(), 2000);
-  } catch (err) {
-    showToast('Could not launch app');
-  }
-});
+// Offline & locked refresh actions
+if (els.btnRetry) {
+  els.btnRetry.addEventListener('click', () => {
+    checkStatus();
+  });
+}
 
-els.btnRetry.addEventListener('click', () => {
-  checkStatus();
-});
+if (els.btnRetryLocked) {
+  els.btnRetryLocked.addEventListener('click', () => {
+    checkStatus();
+  });
+}
 
 // Search
 els.searchInput.addEventListener('input', handleSearch);

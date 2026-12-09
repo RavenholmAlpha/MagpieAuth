@@ -47,11 +47,10 @@ class PatternLock {
     this._onMouseMove = this._onMouseMove.bind(this);
     this._onMouseUp = this._onMouseUp.bind(this);
 
-    // Attach events
+    // Attach events (window mouseup prevents premature cutoff when dragging slightly past edge)
     this.canvas.addEventListener('mousedown', this._onMouseDown);
-    this.canvas.addEventListener('mousemove', this._onMouseMove);
-    this.canvas.addEventListener('mouseup', this._onMouseUp);
-    this.canvas.addEventListener('mouseleave', this._onMouseUp);
+    window.addEventListener('mousemove', this._onMouseMove);
+    window.addEventListener('mouseup', this._onMouseUp);
 
     // Prevent text selection / context menu
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -93,55 +92,41 @@ class PatternLock {
   // ── Intermediate Point Detection ────────────────────────────────
 
   /**
-   * Check if any unselected dots lie on the line between two dots.
-   * This matches the main app's behavior: dragging from 0 → 2 auto-selects 1.
+   * Exact integer collinear intermediate dot calculation matching desktop PatternLock.tsx.
+   * E.g. 0 -> 3 yields [1, 2]; 0 -> 15 yields [5, 10].
    * @param {number} fromIndex - Starting dot index
    * @param {number} toIndex - Target dot index
    * @returns {number[]} Array of intermediate dot indices (in order)
    */
   _getIntermediateDots(fromIndex, toIndex) {
-    const from = this.dots[fromIndex];
-    const to = this.dots[toIndex];
+    const c1 = fromIndex % this.gridSize;
+    const r1 = Math.floor(fromIndex / this.gridSize);
+    const c2 = toIndex % this.gridSize;
+    const r2 = Math.floor(toIndex / this.gridSize);
+
+    const dc = c2 - c1;
+    const dr = r2 - r1;
+
+    let x = Math.abs(dc);
+    let y = Math.abs(dr);
+    while (y !== 0) {
+      const t = y;
+      y = x % y;
+      x = t;
+    }
+    const steps = x;
+    if (steps <= 1) return [];
+
+    const stepC = dc / steps;
+    const stepR = dr / steps;
     const intermediates = [];
-
-    for (const dot of this.dots) {
-      if (dot.index === fromIndex || dot.index === toIndex) continue;
-      if (this.selectedDots.includes(dot.index)) continue;
-
-      // Check if this dot lies on the line segment from → to
-      if (this._isPointOnSegment(from, to, dot)) {
-        intermediates.push({
-          index: dot.index,
-          dist: Math.hypot(dot.x - from.x, dot.y - from.y),
-        });
+    for (let s = 1; s < steps; s++) {
+      const idx = (r1 + stepR * s) * this.gridSize + (c1 + stepC * s);
+      if (!this.selectedDots.includes(idx)) {
+        intermediates.push(idx);
       }
     }
-
-    // Sort by distance from 'from' so they are added in order
-    intermediates.sort((a, b) => a.dist - b.dist);
-    return intermediates.map((d) => d.index);
-  }
-
-  /**
-   * Check if point P lies on the line segment from A to B,
-   * within the hit detection tolerance.
-   */
-  _isPointOnSegment(a, b, p) {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy);
-    if (len === 0) return false;
-
-    // Project P onto line AB
-    const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (len * len);
-    if (t < 0.01 || t > 0.99) return false; // Must be between A and B
-
-    // Distance from P to the projected point
-    const projX = a.x + t * dx;
-    const projY = a.y + t * dy;
-    const dist = Math.hypot(p.x - projX, p.y - projY);
-
-    return dist < 2; // Very tight tolerance for grid-aligned points
+    return intermediates;
   }
 
   // ── Hit Detection ──────────────────────────────────────────────
@@ -394,8 +379,7 @@ class PatternLock {
    */
   destroy() {
     this.canvas.removeEventListener('mousedown', this._onMouseDown);
-    this.canvas.removeEventListener('mousemove', this._onMouseMove);
-    this.canvas.removeEventListener('mouseup', this._onMouseUp);
-    this.canvas.removeEventListener('mouseleave', this._onMouseUp);
+    window.removeEventListener('mousemove', this._onMouseMove);
+    window.removeEventListener('mouseup', this._onMouseUp);
   }
 }

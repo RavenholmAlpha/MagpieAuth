@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
-use crate::commands::AppState;
+use crate::commands::{update_hotp_counter_internal, AppState};
 use crate::http_auth::BearerAuth;
 use crate::{crypto, db, totp};
 
@@ -24,9 +24,12 @@ const TOKEN_TTL_SECS: u64 = 600;
 // ============================================================
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct StatusResponse {
     ok: bool,
     unlocked: bool,
+    locked: bool,
+    has_pattern: bool,
     version: &'static str,
 }
 
@@ -66,7 +69,59 @@ struct TotpResponse {
     success: bool,
     code: Option<String>,
     remaining: Option<u64>,
+    step: Option<u64>,
+    valid_until: Option<i64>,
+    otp_type: Option<totp::OtpType>,
+    digits: Option<usize>,
+    algorithm: Option<totp::OtpAlgorithm>,
+    counter: Option<u64>,
+    next_code: Option<String>,
     error: Option<String>,
+}
+
+impl TotpResponse {
+    fn from_totp_result(res: totp::TotpCodeResponse) -> Self {
+        let remaining = res.valid_until.map(|valid_until_ms| {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let diff_ms = (valid_until_ms - now_ms).max(0) as u64;
+            let secs = (diff_ms + 999) / 1000;
+            if secs == 0 {
+                res.step.unwrap_or(30)
+            } else {
+                secs
+            }
+        });
+
+        Self {
+            success: res.success,
+            code: res.code,
+            remaining,
+            step: res.step,
+            valid_until: res.valid_until,
+            otp_type: res.otp_type,
+            digits: res.digits,
+            algorithm: res.algorithm,
+            counter: res.counter,
+            next_code: res.next_code,
+            error: res.error,
+        }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            code: None,
+            remaining: None,
+            step: None,
+            valid_until: None,
+            otp_type: None,
+            digits: None,
+            algorithm: None,
+            counter: None,
+            next_code: None,
+            error: Some(msg.into()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -105,6 +160,7 @@ pub async fn start_http_server(state: Arc<AppState>) {
             get(handle_get_password),
         )
         .route("/api/vault/items/{id}/totp", get(handle_get_totp))
+        .route("/api/vault/items/{id}/totp/next", post(handle_next_hotp))
         .route("/api/totp/remaining", get(handle_totp_remaining))
         .layer(cors)
         .with_state(state);
@@ -137,9 +193,14 @@ pub async fn start_http_server(state: Arc<AppState>) {
 /// GET /api/status — Check connection and lock status (no auth required)
 async fn handle_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     let unlocked = state.session.require_unlocked().is_ok();
+    let has_pattern = crypto::retrieve_pattern_in(&state.data_dir)
+        .map(|opt| opt.is_some())
+        .unwrap_or(false);
     Json(StatusResponse {
         ok: true,
         unlocked,
+        locked: !unlocked,
+        has_pattern,
         version: env!("CARGO_PKG_VERSION"),
     })
 }
@@ -162,7 +223,7 @@ async fn handle_pattern_auth(
     }
 
     // Retrieve the stored pattern hash
-    let stored_hash = match crypto::retrieve_pattern() {
+    let stored_hash = match crypto::retrieve_pattern_in(&state.data_dir) {
         Ok(Some(hash)) => hash,
         Ok(None) => {
             return Json(AuthResponse {
@@ -309,7 +370,7 @@ async fn handle_get_password(
     }
 }
 
-/// GET /api/vault/items/:id/totp — Get current TOTP code
+/// GET /api/vault/items/:id/totp — Get current OTP code (TOTP / HOTP / Steam)
 async fn handle_get_totp(
     State(state): State<Arc<AppState>>,
     _auth: BearerAuth,
@@ -317,14 +378,7 @@ async fn handle_get_totp(
 ) -> Json<TotpResponse> {
     let conn = match state.db.lock() {
         Ok(c) => c,
-        Err(e) => {
-            return Json(TotpResponse {
-                success: false,
-                code: None,
-                remaining: None,
-                error: Some(e.to_string()),
-            })
-        }
+        Err(e) => return Json(TotpResponse::err(e.to_string())),
     };
 
     match db::get_encrypted_totp_secret(&conn, &id) {
@@ -332,33 +386,28 @@ async fn handle_get_totp(
             Ok(secret_bytes) => {
                 let secret_str = String::from_utf8_lossy(&secret_bytes).to_string();
                 let totp_result = totp::generate_totp_code(&secret_str);
-                Json(TotpResponse {
-                    success: totp_result.success,
-                    code: totp_result.code,
-                    remaining: Some(totp::get_remaining_seconds()),
-                    error: totp_result.error,
-                })
+                Json(TotpResponse::from_totp_result(totp_result))
             }
-            Err(e) => Json(TotpResponse {
-                success: false,
-                code: None,
-                remaining: None,
-                error: Some(e.to_string()),
-            }),
+            Err(e) => Json(TotpResponse::err(e.to_string())),
         },
-        Ok(None) => Json(TotpResponse {
-            success: false,
-            code: None,
-            remaining: None,
-            error: Some("No TOTP secret stored for this item".into()),
-        }),
-        Err(e) => Json(TotpResponse {
-            success: false,
-            code: None,
-            remaining: None,
-            error: Some(e),
-        }),
+        Ok(None) => Json(TotpResponse::err("No OTP secret stored for this item")),
+        Err(e) => Json(TotpResponse::err(e)),
     }
+}
+
+/// POST /api/vault/items/:id/totp/next — Advance HOTP counter and return next code
+async fn handle_next_hotp(
+    State(state): State<Arc<AppState>>,
+    _auth: BearerAuth,
+    Path(id): Path<String>,
+) -> Json<TotpResponse> {
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(e) => return Json(TotpResponse::err(e.to_string())),
+    };
+
+    let result = update_hotp_counter_internal(&conn, &state.imk, &id, None);
+    Json(TotpResponse::from_totp_result(result))
 }
 
 /// GET /api/totp/remaining — Get seconds until next TOTP rotation
