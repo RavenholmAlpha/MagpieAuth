@@ -6,6 +6,7 @@ const resources = {
     translation: {
       common: {
         cancel: "Cancel",
+        back: "Back",
         save: "Save",
         delete: "Delete",
         confirm: "Confirm",
@@ -30,6 +31,7 @@ const resources = {
         itemDeleted: "Item deleted",
         patternUpdated: "Pattern lock updated!",
         shortcutFailed: "Shortcut {{shortcut}} could not be registered (may be in use)",
+        swipeBackToExit: "Swipe back again to leave",
       },
       setupWizard: {
         welcomeTitle: "Welcome to MagpieAuth",
@@ -78,6 +80,7 @@ const resources = {
       },
       labels: {
         all: "All",
+        filterTitle: "Filter by Label",
         manageTitle: "Manage Labels",
         manageDesc: "Create, edit, or delete color labels",
         addNew: "Add New Label",
@@ -182,7 +185,7 @@ const resources = {
         importDesc: "Select a .magpie backup file and enter the password you used to export it.",
         importExternalDesc: "Auto-detects Aegis JSON, 2FAS (.2fas), Bitwarden (JSON/CSV), KeePassXC/1Password CSV, FreeOTP+, Raivo, Steam .maFile, Google Auth migration URI, and otpauth:// .txt files.",
         importExternalBtn: "Select External File & Import",
-        skipDuplicates: "Skip duplicate OTP secrets",
+        skipDuplicates: "Skip duplicate items",
         passwordLabel: "Backup Password*",
         passwordPlaceholder: "Enter a strong password",
         confirmPasswordLabel: "Confirm Password*",
@@ -195,6 +198,16 @@ const resources = {
         importBtn: "Select File & Import",
         exportSuccess: "Vault exported successfully",
         importSuccess: "items imported successfully",
+        importedPart: "{{count}} imported",
+        skippedPart: "{{count}} skipped",
+        failedPart: "{{count}} failed",
+        allSkipped: "All items already exist ({{count}} duplicate skipped)",
+        noOtpToExport: "No OTP accounts found in your vault to export.",
+        emptyVaultExport: "Your vault is empty — nothing to export.",
+        wrongTabMagpieHint: "This looks like a binary or .magpie file. Switch to the 'Encrypted (.magpie)' tab to import it.",
+        importFailed: "Import failed. Please check the file format or password.",
+        showPassword: "Show password",
+        hidePassword: "Hide password",
       },
       settings: {
         title: "Settings",
@@ -267,6 +280,7 @@ const resources = {
     translation: {
       common: {
         cancel: "取消",
+        back: "返回",
         save: "保存",
         delete: "删除",
         confirm: "确认",
@@ -291,6 +305,7 @@ const resources = {
         itemDeleted: "已删除条目",
         patternUpdated: "解锁图案已更新！",
         shortcutFailed: "快捷键 {{shortcut}} 注册失败（可能已被其他程序占用）",
+        swipeBackToExit: "再滑一次返回桌面",
       },
       setupWizard: {
         welcomeTitle: "欢迎使用 MagpieAuth",
@@ -339,6 +354,7 @@ const resources = {
       },
       labels: {
         all: "全部",
+        filterTitle: "按标签筛选",
         manageTitle: "管理分类标签",
         manageDesc: "创建、编辑或删除自定义彩色标签",
         addNew: "新建标签",
@@ -443,7 +459,7 @@ const resources = {
         importDesc: "由于数据经过加密，请提供导出该数据时所使用的密码。",
         importExternalDesc: "自动识别 Aegis JSON、2FAS (.2fas)、Bitwarden (JSON/CSV)、KeePassXC / 1Password CSV、FreeOTP+、Raivo、Steam .maFile、Google 迁移码及标准 otpauth:// 文本。",
         importExternalBtn: "选择文件并批量导入",
-        skipDuplicates: "自动跳过重复的 OTP 密钥",
+        skipDuplicates: "自动跳过重复条目（避免重复导入）",
         passwordLabel: "备份加密密码*",
         passwordPlaceholder: "请设置/输入密码",
         confirmPasswordLabel: "确认密码*",
@@ -456,6 +472,16 @@ const resources = {
         importBtn: "选择文件并导入",
         exportSuccess: "密码库导出成功",
         importSuccess: "条数据已成功导入",
+        importedPart: "成功导入 {{count}} 条",
+        skippedPart: "跳过 {{count}} 条重复",
+        failedPart: "失败 {{count}} 条",
+        allSkipped: "所有条目均已存在（已跳过 {{count}} 条重复项）",
+        noOtpToExport: "当前密码库中没有可导出的 OTP 验证码条目。",
+        emptyVaultExport: "当前密码库为空，暂无可导出数据。",
+        wrongTabMagpieHint: "该文件似乎是二进制或 .magpie 加密备份，请切换到「加密备份 (.magpie)」页签导入。",
+        importFailed: "导入失败，请检查文件格式或备份密码。",
+        showPassword: "显示密码",
+        hidePassword: "隐藏密码",
       },
       settings: {
         title: "设置",

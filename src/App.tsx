@@ -14,6 +14,7 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { QrScannerDialog } from "./components/QrScannerDialog";
 import { useIdleLock } from "./hooks/useIdleLock";
 import { usePlatform } from "./hooks/usePlatform";
+import { useAndroidBack, BACK_PRIORITY } from "./hooks/useAndroidBack";
 import {
   getVaultItems,
   searchItems,
@@ -23,10 +24,13 @@ import {
   registerGlobalShortcut,
   syncLockState,
   setScreenSecurity,
+  moveToBackground,
+  hasExistingVault,
 } from "./lib/tauri-api";
 import type { VaultItemBase, Label } from "./types";
 import { PatternSetupDialog } from "./components/PatternSetupDialog";
 import { LabelManager } from "./components/LabelManager";
+import { LabelFilterDialog } from "./components/LabelFilterDialog";
 import { SetupWizard } from "./components/SetupWizard";
 import { CloseConfirmDialog } from "./components/CloseConfirmDialog";
 
@@ -47,6 +51,33 @@ function App() {
   const [isInitialized, setIsInitialized] = useState(() => {
     return localStorage.getItem("magpie_is_initialized") === "true";
   });
+  const [checkingExistingVault, setCheckingExistingVault] = useState(() => {
+    return localStorage.getItem("magpie_is_initialized") !== "true";
+  });
+
+  // Auto-detect pre-existing vault data or pattern lock on upgrades / WebView cache resets
+  useEffect(() => {
+    if (isInitialized) {
+      setCheckingExistingVault(false);
+      return;
+    }
+    let active = true;
+    hasExistingVault()
+      .then((exists) => {
+        if (!active) return;
+        if (exists) {
+          localStorage.setItem("magpie_is_initialized", "true");
+          setIsInitialized(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setCheckingExistingVault(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isInitialized]);
 
   // Settings state (default to 'normal' to prevent disruptive instant-lock on native dialogs/Alt+Tab)
   const [lockMode, setLockMode] = useState<LockMode>(() => {
@@ -65,6 +96,7 @@ function App() {
   const [showExportImport, setShowExportImport] = useState(false);
   const [showPatternSetup, setShowPatternSetup] = useState(false);
   const [showLabelManager, setShowLabelManager] = useState(false);
+  const [showLabelFilter, setShowLabelFilter] = useState(false);
   const [exportImportMode, setExportImportMode] = useState<"export" | "import">("export");
   const [showSettings, setShowSettings] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -104,6 +136,7 @@ function App() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastBackPressRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -240,6 +273,7 @@ function App() {
     setShowSettings(false);
     setShowExportImport(false);
     setShowLabelManager(false);
+    setShowLabelFilter(false);
     setShowPatternSetup(false);
   }, [isLocked, isInitialized]);
 
@@ -258,6 +292,50 @@ function App() {
       if (unlistenFn) unlistenFn();
     };
   }, [handleLock, platform.supportsTray]);
+
+  // Reset double-back exit timer whenever navigation state changes
+  useEffect(() => {
+    lastBackPressRef.current = 0;
+  }, [
+    isLocked,
+    isInitialized,
+    selectedItem,
+    showAddEdit,
+    showQuickScanner,
+    showSettings,
+    showExportImport,
+    showLabelManager,
+    showLabelFilter,
+    showPatternSetup,
+    hasActiveFilter,
+  ]);
+
+  // Android back gesture: clear active search/label filter before triggering root exit prompt
+  useAndroidBack(
+    platform.isMobile && !isLocked && isInitialized && hasActiveFilter,
+    () => {
+      setSearchQuery("");
+      setSelectedLabelId(null);
+      searchInputRef.current?.blur();
+    },
+    BACK_PRIORITY.FILTER
+  );
+
+  // Android root back gesture: require double-back within 2s to smoothly return to launcher
+  useAndroidBack(
+    platform.isMobile,
+    () => {
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        lastBackPressRef.current = 0;
+        void moveToBackground();
+      } else {
+        lastBackPressRef.current = now;
+        showToast(t("toast.swipeBackToExit"));
+      }
+    },
+    BACK_PRIORITY.ROOT
+  );
 
   // Pause auto-lock when locked, during initial setup, or when native file/auth/scanner overlays are active
   useIdleLock(
@@ -284,7 +362,7 @@ function App() {
       // '/' when not typing in an input -> focus search bar
       const tag = (e.target as HTMLElement | null)?.tagName;
       const isEditingField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-      if (e.key === "/" && !isEditingField && !showAddEdit && !showSettings && !showExportImport) {
+      if (e.key === "/" && !isEditingField && !showAddEdit && !showSettings && !showExportImport && !showLabelFilter) {
         e.preventDefault();
         searchInputRef.current?.focus();
         return;
@@ -298,6 +376,8 @@ function App() {
           setShowPatternSetup(false);
         } else if (showLabelManager) {
           setShowLabelManager(false);
+        } else if (showLabelFilter) {
+          setShowLabelFilter(false);
         } else if (showExportImport) {
           setShowExportImport(false);
         } else if (showAddEdit) {
@@ -319,6 +399,7 @@ function App() {
     showCloseConfirm,
     showPatternSetup,
     showLabelManager,
+    showLabelFilter,
     showExportImport,
     showAddEdit,
     selectedItem,
@@ -403,7 +484,7 @@ function App() {
       >
         {/* Setup Wizard */}
         <AnimatePresence>
-          {!isInitialized && (
+          {!checkingExistingVault && !isInitialized && (
             <SetupWizard
               onComplete={() => {
                 setIsInitialized(true);
@@ -416,7 +497,7 @@ function App() {
 
         {/* Lock Screen */}
         <AnimatePresence>
-          {isInitialized && isLocked && <LockScreen onUnlock={handleUnlock} />}
+          {!checkingExistingVault && isInitialized && isLocked && <LockScreen onUnlock={handleUnlock} />}
         </AnimatePresence>
 
         {/* Main Layout */}
@@ -428,15 +509,14 @@ function App() {
             nativeScannerActive ? "pointer-events-none" : ""
           }`}
         >
-          {/* Header (Top Navigation, Search, Quick Scan on mobile & Label Filter Chips) */}
+          {/* Header (Top Navigation, Search + Filter Button, Quick Scan on mobile) */}
           <Header
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             searchInputRef={searchInputRef}
             labels={labels}
             selectedLabelId={selectedLabelId}
-            onSelectLabel={setSelectedLabelId}
-            onManageLabels={() => setShowLabelManager(true)}
+            onOpenLabelFilter={() => setShowLabelFilter(true)}
             onAddNew={handleAddNew}
             onQuickScan={() => setShowQuickScanner(true)}
             onOpenSettings={() => setShowSettings(!showSettings)}
@@ -526,6 +606,22 @@ function App() {
             setPendingScannedPayload(decoded);
             setShowAddEdit(true);
           }}
+        />
+
+        {/* Label Filter Dialog */}
+        <LabelFilterDialog
+          isOpen={showLabelFilter}
+          labels={labels}
+          selectedLabelId={selectedLabelId}
+          onSelect={(id) => {
+            setSelectedLabelId(id);
+            setShowLabelFilter(false);
+          }}
+          onManageLabels={() => {
+            setShowLabelFilter(false);
+            setShowLabelManager(true);
+          }}
+          onClose={() => setShowLabelFilter(false)}
         />
 
         {/* Label Manager Dialog */}

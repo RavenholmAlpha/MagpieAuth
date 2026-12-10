@@ -3,7 +3,6 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Fingerprint, AlertTriangle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { verifySystemAuth, verifyPatternLock, hasPatternLock, checkSystemAuthAvailable } from "../lib/tauri-api";
-import { useTheme } from "../hooks/useTheme";
 import { usePlatform } from "../hooks/usePlatform";
 import { PatternLock } from "./PatternLock";
 
@@ -13,7 +12,6 @@ interface LockScreenProps {
 
 export function LockScreen({ onUnlock }: LockScreenProps) {
   const { t } = useTranslation();
-  const { actualTheme } = useTheme();
   const platform = usePlatform();
   const [isVerifying, setIsVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -116,9 +114,9 @@ export function LockScreen({ onUnlock }: LockScreenProps) {
             <div className="relative">
               <div className="w-18 h-18 rounded-2xl glass flex items-center justify-center overflow-hidden">
                 <img
-                  src={actualTheme === "dark" ? "/MPAW.png" : "/MPA.png"}
+                  src="/logo-mark.svg"
                   alt="MagpieAuth Logo"
-                  className="w-14 h-14 object-contain"
+                  className="w-14 h-14 object-contain drop-shadow-sm"
                 />
               </div>
             </div>

@@ -1,8 +1,10 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Plus, Trash2, Edit2, Check } from "lucide-react";
+import { X, ChevronLeft, Plus, Trash2, Edit2, Check } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getLabels, addLabel, updateLabel, deleteLabel } from "../lib/tauri-api";
+import { usePlatform } from "../hooks/usePlatform";
+import { useAndroidBack, BACK_PRIORITY } from "../hooks/useAndroidBack";
 import type { Label } from "../types";
 
 const LABEL_COLORS = [
@@ -19,6 +21,7 @@ interface LabelManagerProps {
 
 export function LabelManager({ isOpen, onClose, onLabelsChange }: LabelManagerProps) {
   const { t } = useTranslation();
+  const platform = usePlatform();
   const [labels, setLabels] = useState<Label[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -66,6 +69,17 @@ export function LabelManager({ isOpen, onClose, onLabelsChange }: LabelManagerPr
   const handleCancelEdit = () => {
     setEditingId(null);
   };
+
+  // Layered Android back support: inner edit/delete confirm -> close LabelManager
+  useAndroidBack(
+    isOpen && (confirmDeleteId !== null || editingId !== null),
+    () => {
+      if (confirmDeleteId !== null) setConfirmDeleteId(null);
+      else setEditingId(null);
+    },
+    BACK_PRIORITY.LABEL_MANAGER_INNER
+  );
+  useAndroidBack(isOpen, onClose, BACK_PRIORITY.LABEL_MANAGER);
 
   const handleSave = async () => {
     if (!draftName.trim()) return;
@@ -117,20 +131,36 @@ export function LabelManager({ isOpen, onClose, onLabelsChange }: LabelManagerPr
             {/* Header */}
             <div className="relative flex items-center justify-center px-6 pt-5 pb-4 border-b border-border-subtle shrink-0">
               <div className="absolute top-2 left-1/2 -translate-x-1/2 w-10 h-1.5 rounded-full bg-primary/15" />
+              {platform.isMobile && (
+                <button
+                  onClick={() => {
+                    if (confirmDeleteId !== null) setConfirmDeleteId(null);
+                    else if (editingId !== null) setEditingId(null);
+                    else onClose();
+                  }}
+                  className="absolute left-5 top-1/2 -translate-y-1/2 mt-1 w-9 h-9 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] active:scale-95 transition-all duration-200 cursor-pointer shrink-0"
+                  title={t("common.back")}
+                  aria-label={t("common.back")}
+                >
+                  <ChevronLeft className="w-5 h-5 text-primary" strokeWidth={2} />
+                </button>
+              )}
               <h2 className="text-[17px] font-semibold text-primary mt-1">
                 {t("labels.manageTitle")}
               </h2>
-              <button
-                onClick={onClose}
-                className="absolute right-6 top-1/2 -translate-y-1/2 mt-1 w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4 text-muted" strokeWidth={2} />
-              </button>
+              {!platform.isMobile && (
+                <button
+                  onClick={onClose}
+                  className="absolute right-6 top-1/2 -translate-y-1/2 mt-1 w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0"
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4 text-muted" strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             {/* List Body */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-4">
+            <div className="flex-1 overflow-y-auto p-6 pb-safe space-y-4">
               {!editingId && (
                 <button
                   onClick={handleStartAdd}

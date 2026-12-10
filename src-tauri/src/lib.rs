@@ -151,6 +151,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_platform_info,
             commands::set_screen_security,
+            commands::move_to_background,
             commands::get_vault_items,
             commands::search_items,
             commands::add_item,
@@ -167,6 +168,7 @@ pub fn run() {
             commands::set_pattern_lock,
             commands::verify_pattern_lock,
             commands::has_pattern_lock,
+            commands::has_existing_vault,
             commands::parse_otpauth_uri,
             commands::build_otp_uri,
             commands::import_migration_entries,

@@ -54,4 +54,12 @@ impl<R: Runtime> MagpieAndroid<R> {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn move_to_background(&self) -> Result<(), String> {
+        let _: serde_json::Value = self
+            .0
+            .run_mobile_plugin("moveToBackground", json!({}))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }

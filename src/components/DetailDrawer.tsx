@@ -1,8 +1,10 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Eye, EyeOff, Copy, Trash2, Edit3, Clock, Key, User, QrCode } from "lucide-react";
+import { X, ChevronLeft, Eye, EyeOff, Copy, Trash2, Edit3, Clock, Key, User, QrCode } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import QRCode from "qrcode";
+import { usePlatform } from "../hooks/usePlatform";
+import { useAndroidBack, BACK_PRIORITY } from "../hooks/useAndroidBack";
 import {
   copyToClipboard,
   copySensitiveToClipboard,
@@ -32,6 +34,7 @@ interface DetailDrawerProps {
 
 export function DetailDrawer({ item, onClose, onEdit, onDeleted, onToast }: DetailDrawerProps) {
   const { t, i18n } = useTranslation();
+  const platform = usePlatform();
   const [passwordVisible, setPasswordVisible] = useState(false);
   const [password, setPassword] = useState<string | null>(null);
   const [passwordCopied, setPasswordCopied] = useState(false);
@@ -168,8 +171,14 @@ export function DetailDrawer({ item, onClose, onEdit, onDeleted, onToast }: Deta
     setPasswordVisible(false);
     setPassword(null);
     setShowExportQr(false);
+    setShowDeleteConfirm(false);
     onClose();
   };
+
+  // Layered Android back gesture support: QR modal -> delete confirm -> DetailDrawer
+  useAndroidBack(Boolean(item && showExportQr), () => setShowExportQr(false), BACK_PRIORITY.DETAIL_QR_MODAL);
+  useAndroidBack(Boolean(item && showDeleteConfirm), () => setShowDeleteConfirm(false), BACK_PRIORITY.DETAIL_CONFIRM);
+  useAndroidBack(Boolean(item), handleClose, BACK_PRIORITY.DETAIL_DRAWER);
 
   return (
     <AnimatePresence>
@@ -196,9 +205,20 @@ export function DetailDrawer({ item, onClose, onEdit, onDeleted, onToast }: Deta
                        flex flex-col overflow-hidden shadow-2xl"
           >
             {/* Header */}
-            <div className="relative px-6 pt-5 pb-4 border-b border-border-subtle shrink-0 flex items-center justify-between">
+            <div className="relative px-5 pt-5 pb-4 border-b border-border-subtle shrink-0 flex items-center justify-between gap-2">
               <div className="absolute top-2 left-1/2 -translate-x-1/2 w-10 h-1.5 rounded-full bg-primary/15" />
-              <div className="flex items-center gap-3 min-w-0 pr-4 mt-2">
+              <div className="flex items-center gap-2.5 min-w-0 pr-2 mt-2">
+                {platform.isMobile && (
+                  <button
+                    onClick={handleClose}
+                    className="w-9 h-9 -ml-1 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06]
+                               active:scale-95 transition-all duration-200 cursor-pointer shrink-0"
+                    title={t("common.back")}
+                    aria-label={t("common.back")}
+                  >
+                    <ChevronLeft className="w-5 h-5 text-primary" strokeWidth={2} />
+                  </button>
+                )}
                 <div
                   className={`w-11 h-11 rounded-[14px] flex items-center justify-center text-[16px] font-semibold shrink-0 shadow-inner ${
                     !item.labelColor ? stringToColorClass(item.title) : ""
@@ -238,15 +258,17 @@ export function DetailDrawer({ item, onClose, onEdit, onDeleted, onToast }: Deta
                   </p>
                 </div>
               </div>
-              <button
-                onClick={handleClose}
-                className="w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06]
-                           hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0 mt-2"
-                title="Close"
-                aria-label="Close details"
-              >
-                <X className="w-4 h-4 text-muted" strokeWidth={2} />
-              </button>
+              {!platform.isMobile && (
+                <button
+                  onClick={handleClose}
+                  className="w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06]
+                             hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0 mt-2"
+                  title="Close"
+                  aria-label="Close details"
+                >
+                  <X className="w-4 h-4 text-muted" strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             {/* Content */}
@@ -421,7 +443,7 @@ export function DetailDrawer({ item, onClose, onEdit, onDeleted, onToast }: Deta
             </div>
 
             {/* Footer Actions */}
-            <div className="px-5 py-4 border-t border-border-subtle flex items-center gap-2">
+            <div className="px-5 py-4 pb-safe border-t border-border-subtle flex items-center gap-2">
               <button
                 onClick={() => onEdit(item)}
                 className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg

@@ -1,7 +1,9 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Eye, EyeOff, RefreshCw, QrCode, ChevronDown, Check, Sparkles } from "lucide-react";
+import { X, ChevronLeft, Eye, EyeOff, RefreshCw, QrCode, ChevronDown, Check, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { usePlatform } from "../hooks/usePlatform";
+import { useAndroidBack, BACK_PRIORITY } from "../hooks/useAndroidBack";
 import {
   addItem,
   updateItem,
@@ -59,6 +61,7 @@ export function AddEditDialog({
   onNativeScanningChange,
 }: AddEditDialogProps) {
   const { t } = useTranslation();
+  const platform = usePlatform();
   const isEditing = editingItem !== null;
 
   const [title, setTitle] = useState("");
@@ -154,6 +157,14 @@ export function AddEditDialog({
       if (showQrScanner) onSuspendAutoLock?.(false);
     };
   }, [showQrScanner, onSuspendAutoLock]);
+
+  useAndroidBack(
+    isOpen,
+    () => {
+      if (!saving) onClose();
+    },
+    BACK_PRIORITY.ADD_EDIT
+  );
 
   const handleGeneratePassword = () => {
     const pw = generatePassword(20);
@@ -440,16 +451,28 @@ export function AddEditDialog({
               {/* Header */}
               <div className="relative flex items-center justify-center px-6 pt-5 pb-4 border-b border-border-subtle shrink-0">
                 <div className="absolute top-2 left-1/2 -translate-x-1/2 w-10 h-1.5 rounded-full bg-primary/15" />
+                {platform.isMobile && (
+                  <button
+                    onClick={onClose}
+                    className="absolute left-5 top-1/2 -translate-y-1/2 mt-1 w-9 h-9 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] active:scale-95 transition-all duration-200 cursor-pointer shrink-0"
+                    title={t("common.back")}
+                    aria-label={t("common.back")}
+                  >
+                    <ChevronLeft className="w-5 h-5 text-primary" strokeWidth={2} />
+                  </button>
+                )}
                 <h2 className="text-[17px] font-semibold text-primary mt-1">
                   {isEditing ? t("addEdit.editTitle") : t("addEdit.addTitle")}
                 </h2>
-                <button
-                  onClick={onClose}
-                  className="absolute right-6 top-1/2 -translate-y-1/2 mt-1 w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0"
-                  title="Close"
-                >
-                  <X className="w-4 h-4 text-muted" strokeWidth={2} />
-                </button>
+                {!platform.isMobile && (
+                  <button
+                    onClick={onClose}
+                    className="absolute right-6 top-1/2 -translate-y-1/2 mt-1 w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0"
+                    title="Close"
+                  >
+                    <X className="w-4 h-4 text-muted" strokeWidth={2} />
+                  </button>
+                )}
               </div>
 
               {/* Form */}
@@ -883,7 +906,7 @@ export function AddEditDialog({
               </div>
 
               {/* Footer */}
-              <div className="px-6 py-5 border-t border-border-subtle flex gap-3 shrink-0 bg-background/50 backdrop-blur-md">
+              <div className="px-6 py-5 pb-safe border-t border-border-subtle flex gap-3 shrink-0 bg-background/50 backdrop-blur-md">
                 <button
                   onClick={onClose}
                   className="flex-1 py-3 rounded-xl text-sm font-medium text-muted-dark

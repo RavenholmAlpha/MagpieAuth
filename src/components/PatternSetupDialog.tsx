@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, ShieldCheck, AlertCircle } from "lucide-react";
+import { X, ChevronLeft, ShieldCheck, AlertCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PatternLock } from "./PatternLock";
 import { setPatternLock } from "../lib/tauri-api";
+import { useAndroidBack, BACK_PRIORITY } from "../hooks/useAndroidBack";
 
 interface PatternSetupDialogProps {
   isOpen: boolean;
@@ -30,6 +31,19 @@ export function PatternSetupDialog({ isOpen, onClose, onSetSuccess }: PatternSet
       setResetKey((k) => k + 1);
     }
   }, [isOpen]);
+
+  const handleStepBack = () => {
+    if (step === "confirm") {
+      setStep("draw");
+      setFirstPattern([]);
+      setErrorMsg(null);
+      setResetKey((k) => k + 1);
+    } else if (!saving) {
+      onClose();
+    }
+  };
+
+  useAndroidBack(isOpen, handleStepBack, BACK_PRIORITY.PATTERN_SETUP);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -92,6 +106,15 @@ export function PatternSetupDialog({ isOpen, onClose, onSetSuccess }: PatternSet
             exit={{ scale: 0.95, opacity: 0, y: 20 }}
             className="relative w-full max-w-[340px] glass-strong rounded-3xl p-6 border border-border-subtle shadow-2xl flex flex-col items-center"
           >
+            {step === "confirm" && (
+              <button
+                onClick={handleStepBack}
+                className="absolute top-4 left-4 p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-muted hover:text-primary transition-colors cursor-pointer"
+                aria-label={t("common.back")}
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            )}
             <button
               onClick={onClose}
               className="absolute top-4 right-4 p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-muted hover:text-primary transition-colors cursor-pointer"

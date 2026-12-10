@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::State;
@@ -75,6 +75,19 @@ pub fn set_screen_security(
             .set_screen_security(ScreenSecurityRequest { enabled })?;
     }
     Ok(enabled)
+}
+
+/// Move the Android app smoothly to the background (launcher) on double-back from root screen
+#[tauri::command]
+pub fn move_to_background(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_magpie_android::MagpieAndroidExt;
+        app.magpie_android().move_to_background()?;
+    }
+    Ok(())
 }
 
 // ============================================================
@@ -436,6 +449,24 @@ pub fn has_pattern_lock(state: State<'_, Arc<AppState>>) -> bool {
         .unwrap_or(false)
 }
 
+/// Detect whether this installation already has existing vault items or a pattern lock on disk.
+/// Prevents upgrades or WebView cache resets from getting stuck on SetupWizard.
+#[tauri::command]
+pub fn has_existing_vault(state: State<'_, Arc<AppState>>) -> bool {
+    if crypto::retrieve_pattern_in(&state.data_dir)
+        .map(|opt| opt.is_some())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(conn) = state.db.lock() {
+        if matches!(db::has_any_items(&conn), Ok(true)) {
+            return true;
+        }
+    }
+    false
+}
+
 // ============================================================
 // OTP URI / Migration / Config Builders
 // ============================================================
@@ -560,23 +591,38 @@ pub fn get_remaining_seconds() -> u64 {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportItem {
+    #[serde(default)]
     id: String,
     title: String,
+    #[serde(default)]
     account: Option<String>,
+    #[serde(default)]
     password_plaintext: Option<String>,
+    #[serde(default)]
     totp_secret_plaintext: Option<String>,
+    #[serde(default)]
     label_id: Option<String>,
+    #[serde(default)]
     created_at: i64,
+    #[serde(default)]
     updated_at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportData {
+    #[serde(default = "default_export_version")]
     version: u32,
+    #[serde(default)]
     exported_at: i64,
+    #[serde(default)]
     items: Vec<ExportItem>,
+    #[serde(default)]
     labels: Vec<db::Label>,
+}
+
+fn default_export_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -740,6 +786,11 @@ fn persist_imported_entries(
 fn build_encrypted_magpie_bytes(state: &Arc<AppState>, password: &str) -> Result<Vec<u8>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let items = db::get_all_full_items(&conn).map_err(|e| e.to_string())?;
+    let labels = db::get_all_labels(&conn).unwrap_or_default();
+
+    if items.is_empty() && labels.is_empty() {
+        return Err("Vault is empty — nothing to export".into());
+    }
 
     let export_items: Vec<ExportItem> = items
         .iter()
@@ -769,7 +820,6 @@ fn build_encrypted_magpie_bytes(state: &Arc<AppState>, password: &str) -> Result
         })
         .collect();
 
-    let labels = db::get_all_labels(&conn).unwrap_or_default();
     let export_data = ExportData {
         version: 2,
         exported_at: chrono::Utc::now().timestamp_millis(),
@@ -781,55 +831,162 @@ fn build_encrypted_magpie_bytes(state: &Arc<AppState>, password: &str) -> Result
     crypto::encrypt_export(&json, password).map_err(|e| e.to_string())
 }
 
-fn import_magpie_bytes_internal(
-    state: &Arc<AppState>,
+fn import_magpie_bytes_into_conn(
+    conn: &mut rusqlite::Connection,
+    imk: &[u8; 32],
     file_bytes: &[u8],
     password: &str,
-) -> Result<u32, String> {
+    skip_duplicates: bool,
+) -> Result<import_export::ImportSummary, String> {
     let decrypted = crypto::decrypt_import(file_bytes, password).map_err(|e| e.to_string())?;
     let export_data: ExportData =
         serde_json::from_slice(&decrypted).map_err(|e| format!("Invalid backup format: {}", e))?;
 
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start import transaction: {}", e))?;
 
-    if export_data.version >= 2 {
-        for label in export_data.labels {
-            let stmt = conn.query_row(
-                "SELECT id FROM labels WHERE id = ?1",
-                rusqlite::params![label.id],
-                |_| Ok(()),
-            );
-            if stmt.is_err() {
-                let _ = conn.execute(
-                    "INSERT INTO labels (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![label.id, label.name, label.color, label.created_at],
-                );
+    let (mut existing_otp_keys, mut existing_pw_keys) = if skip_duplicates {
+        build_existing_dedup_sets(&tx, imk)
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
+
+    // Load existing labels so cross-device imports reuse matching IDs OR case-insensitive same-name labels
+    let mut existing_label_ids: HashSet<String> = HashSet::new();
+    let mut label_name_to_id: HashMap<String, String> = HashMap::new();
+    if let Ok(existing_labels) = db::get_all_labels(&tx) {
+        for lbl in existing_labels {
+            existing_label_ids.insert(lbl.id.clone());
+            label_name_to_id
+                .entry(lbl.name.trim().to_ascii_lowercase())
+                .or_insert(lbl.id);
+        }
+    }
+
+    let mut label_id_map: HashMap<String, String> = HashMap::new();
+    if export_data.version >= 2 || !export_data.labels.is_empty() {
+        for label in &export_data.labels {
+            let norm_name = label.name.trim().to_ascii_lowercase();
+            if existing_label_ids.contains(&label.id) {
+                label_id_map.insert(label.id.clone(), label.id.clone());
+            } else if let Some(existing_id) = label_name_to_id.get(&norm_name) {
+                label_id_map.insert(label.id.clone(), existing_id.clone());
+            } else {
+                let created_at = if label.created_at > 0 {
+                    label.created_at
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                if tx
+                    .execute(
+                        "INSERT INTO labels (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![label.id, label.name, label.color, created_at],
+                    )
+                    .is_ok()
+                {
+                    existing_label_ids.insert(label.id.clone());
+                    label_name_to_id
+                        .entry(norm_name)
+                        .or_insert_with(|| label.id.clone());
+                    label_id_map.insert(label.id.clone(), label.id.clone());
+                }
             }
         }
     }
 
-    let mut count = 0u32;
+    let mut imported = 0u32;
+    let mut skipped_duplicates = 0u32;
+    let mut failed = 0u32;
+    let mut errors: Vec<String> = Vec::new();
+
     for item in &export_data.items {
+        let cleaned_password = item
+            .password_plaintext
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let cleaned_totp = item
+            .totp_secret_plaintext
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if skip_duplicates {
+            if let Some(ref secret_raw) = cleaned_totp {
+                if let Ok(cfg) = totp::parse_stored_secret(secret_raw) {
+                    let key = format!("{:?}:{}", cfg.otp_type, cfg.secret);
+                    if existing_otp_keys.contains(&key) {
+                        skipped_duplicates += 1;
+                        continue;
+                    }
+                    existing_otp_keys.insert(key);
+                }
+            } else if let Some(ref pw) = cleaned_password {
+                let key = (
+                    item.title.trim().to_ascii_lowercase(),
+                    item.account
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase(),
+                    pw.clone(),
+                );
+                if existing_pw_keys.contains(&key) {
+                    skipped_duplicates += 1;
+                    continue;
+                }
+                existing_pw_keys.insert(key);
+            }
+        }
+
+        let resolved_label_id = item.label_id.as_ref().and_then(|old_id| {
+            label_id_map
+                .get(old_id)
+                .cloned()
+                .or_else(|| existing_label_ids.contains(old_id).then(|| old_id.clone()))
+        });
+
         let payload = db::ItemPayload {
             title: item.title.clone(),
             account: item.account.clone(),
-            password: item
-                .password_plaintext
-                .clone()
+            password: cleaned_password
                 .map(db::SecretField::Set)
                 .unwrap_or(db::SecretField::Clear),
-            totp_secret: item
-                .totp_secret_plaintext
-                .clone()
+            totp_secret: cleaned_totp
                 .map(db::SecretField::Set)
                 .unwrap_or(db::SecretField::Clear),
-            label_id: item.label_id.clone(),
+            label_id: resolved_label_id,
         };
-        db::insert_item(&conn, &payload, &state.imk)?;
-        count += 1;
+        match db::insert_item(&tx, &payload, imk) {
+            Ok(_) => imported += 1,
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("'{}': {}", item.title, e));
+            }
+        }
     }
 
-    Ok(count)
+    tx.commit()
+        .map_err(|e| format!("Failed to commit import transaction: {}", e))?;
+
+    Ok(import_export::ImportSummary {
+        format: "MagpieAuth Backup".into(),
+        imported,
+        skipped_duplicates,
+        failed,
+        errors,
+    })
+}
+
+fn import_magpie_bytes_internal(
+    state: &Arc<AppState>,
+    file_bytes: &[u8],
+    password: &str,
+    skip_duplicates: bool,
+) -> Result<import_export::ImportSummary, String> {
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    import_magpie_bytes_into_conn(&mut conn, &state.imk, file_bytes, password, skip_duplicates)
 }
 
 fn build_otp_uris_text(state: &Arc<AppState>) -> Result<ExportTextResponse, String> {
@@ -847,6 +1004,10 @@ fn build_otp_uris_text(state: &Arc<AppState>) -> Result<ExportTextResponse, Stri
                 lines.push(cfg.to_uri(Some(&item.title), item.account.as_deref()));
             }
         }
+    }
+
+    if lines.is_empty() {
+        return Err("No OTP items found to export".into());
     }
 
     let count = lines.len() as u32;
@@ -1026,10 +1187,11 @@ pub async fn import_vault(
     state: State<'_, Arc<AppState>>,
     file_path: String,
     password: String,
-) -> Result<u32, String> {
+    skip_duplicates: Option<bool>,
+) -> Result<import_export::ImportSummary, String> {
     require_export_import_auth(&app, window, &state).await?;
     let file_bytes = std::fs::read(&file_path).map_err(|e| e.to_string())?;
-    import_magpie_bytes_internal(&state, &file_bytes, &password)
+    import_magpie_bytes_internal(&state, &file_bytes, &password, skip_duplicates.unwrap_or(true))
 }
 
 /// Cross-platform encrypted .magpie import from raw bytes read by plugin-fs
@@ -1040,9 +1202,10 @@ pub async fn import_vault_bytes(
     state: State<'_, Arc<AppState>>,
     file_bytes: Vec<u8>,
     password: String,
-) -> Result<u32, String> {
+    skip_duplicates: Option<bool>,
+) -> Result<import_export::ImportSummary, String> {
     require_export_import_auth(&app, window, &state).await?;
-    import_magpie_bytes_internal(&state, &file_bytes, &password)
+    import_magpie_bytes_internal(&state, &file_bytes, &password, skip_duplicates.unwrap_or(true))
 }
 
 // ============================================================
@@ -1269,5 +1432,249 @@ mod tests {
             persist_imported_entries(&conn, &imk, batch.format, batch.entries, batch.errors, true);
         assert_eq!(summary.imported, 1);
         assert_eq!(summary.skipped_duplicates, 1);
+    }
+
+    #[test]
+    fn legacy_v0_vault_db_migrates_and_reads_raw_base32_totp() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "magpieauth_legacy_upgrade_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("vault.db");
+
+        let imk = *crypto::generate_imk();
+        let legacy_id = "legacy-item-001";
+        let enc_pw = crypto::encrypt_field(b"old-s3cr3t!", &imk, legacy_id.as_bytes()).unwrap();
+        let enc_totp =
+            crypto::encrypt_field(b"jbsw y3dp ehpk 3pxp===", &imk, legacy_id.as_bytes()).unwrap();
+
+        // Simulate ancient pre-label vault.db schema (no labels table, no label_id column)
+        {
+            let old_conn = rusqlite::Connection::open(&db_path).unwrap();
+            old_conn
+                .execute_batch(
+                    "CREATE TABLE vault_items (
+                        id                    TEXT PRIMARY KEY NOT NULL,
+                        title                 TEXT NOT NULL,
+                        account               TEXT,
+                        encrypted_password    BLOB,
+                        encrypted_totp_secret BLOB,
+                        created_at            INTEGER NOT NULL,
+                        updated_at            INTEGER NOT NULL
+                    );",
+                )
+                .unwrap();
+            old_conn
+                .execute(
+                    "INSERT INTO vault_items (id, title, account, encrypted_password, encrypted_totp_secret, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1700000000000, 1700000000000)",
+                    rusqlite::params![legacy_id, "GitHub Legacy", "alice@example.com", enc_pw, enc_totp],
+                )
+                .unwrap();
+        }
+
+        // Open with current init_db_at (must migrate safely without touching existing rows)
+        let conn = db::init_db_at(&tmp_dir).unwrap();
+        assert!(db::has_any_items(&conn).unwrap());
+        let items = db::get_all_items(&conn).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "GitHub Legacy");
+        assert!(items[0].has_password);
+        assert!(items[0].has_totp);
+        assert_eq!(items[0].label_id, None);
+
+        // Verify password and legacy raw Base32 TOTP decrypt & generate cleanly
+        let pw_blob = db::get_encrypted_password(&conn, legacy_id).unwrap().unwrap();
+        let pw_plain = crypto::decrypt_field(&pw_blob, &imk, legacy_id.as_bytes()).unwrap();
+        assert_eq!(pw_plain, b"old-s3cr3t!");
+
+        let totp_blob = db::get_encrypted_totp_secret(&conn, legacy_id)
+            .unwrap()
+            .unwrap();
+        let totp_plain =
+            String::from_utf8(crypto::decrypt_field(&totp_blob, &imk, legacy_id.as_bytes()).unwrap())
+                .unwrap();
+        let code_res = totp::generate_totp_code(&totp_plain);
+        assert!(code_res.success);
+        assert_eq!(code_res.code.as_deref().map(str::len), Some(6));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn legacy_v1_and_v2_magpie_backups_import_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "magpieauth_backup_compat_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut conn = db::init_db_at(&tmp_dir).unwrap();
+        let imk = *crypto::generate_imk();
+
+        // Simulate legacy v1 .magpie JSON (no labels array, no labelId, whitespace totp on one row)
+        let v1_json = br#"{
+            "version": 1,
+            "exportedAt": 1700000000000,
+            "items": [
+                {
+                    "id": "v1-a",
+                    "title": "Legacy V1 TOTP",
+                    "account": "bob",
+                    "passwordPlaintext": "pw123456",
+                    "totpSecretPlaintext": "JBSWY3DPEHPK3PXP",
+                    "createdAt": 1700000000000,
+                    "updatedAt": 1700000000000
+                },
+                {
+                    "id": "v1-b",
+                    "title": "Legacy V1 Password Only",
+                    "account": null,
+                    "passwordPlaintext": "onlypw",
+                    "totpSecretPlaintext": "   "
+                }
+            ]
+        }"#;
+        let encrypted_v1 = crypto::encrypt_export(v1_json, "backup-pass-123").unwrap();
+        let imported_v1 = import_magpie_bytes_into_conn(
+            &mut conn,
+            &imk,
+            &encrypted_v1,
+            "backup-pass-123",
+            true,
+        )
+        .unwrap();
+        assert_eq!(imported_v1.imported, 2);
+        assert_eq!(imported_v1.skipped_duplicates, 0);
+
+        // Simulate v1.3.2 v2 .magpie JSON with labels & distinct otpauth URI
+        let v2_json = br##"{
+            "version": 2,
+            "exportedAt": 1710000000000,
+            "labels": [
+                { "id": "lbl-work", "name": "Work", "color": "#3b82f6", "created_at": 1710000000000 }
+            ],
+            "items": [
+                {
+                    "id": "v2-a",
+                    "title": "Cloudflare",
+                    "account": "ops@corp.io",
+                    "passwordPlaintext": null,
+                    "totpSecretPlaintext": "otpauth://totp/Cloudflare:ops@corp.io?secret=GEZDGNBVGY3TQOJQ&issuer=Cloudflare",
+                    "labelId": "lbl-work",
+                    "createdAt": 1710000000000,
+                    "updatedAt": 1710000000000
+                }
+            ]
+        }"##;
+        let encrypted_v2 = crypto::encrypt_export(v2_json, "backup-pass-456").unwrap();
+        let imported_v2 = import_magpie_bytes_into_conn(
+            &mut conn,
+            &imk,
+            &encrypted_v2,
+            "backup-pass-456",
+            true,
+        )
+        .unwrap();
+        assert_eq!(imported_v2.imported, 1);
+        assert_eq!(imported_v2.skipped_duplicates, 0);
+
+        let all_items = db::get_all_items(&conn).unwrap();
+        assert_eq!(all_items.len(), 3);
+        let all_labels = db::get_all_labels(&conn).unwrap();
+        assert_eq!(all_labels.len(), 1);
+        assert_eq!(all_labels[0].name, "Work");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn magpie_backup_deduplicates_items_and_merges_same_name_labels() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "magpieauth_dedup_merge_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut conn = db::init_db_at(&tmp_dir).unwrap();
+        let imk = *crypto::generate_imk();
+
+        // Pre-populate Device B with its own "work" label (different UUID!) and an existing item
+        let local_label_id = db::insert_label(
+            &conn,
+            &db::LabelPayload {
+                name: "Work".into(),
+                color: "#10b981".into(),
+            },
+        )
+        .unwrap();
+        db::insert_item(
+            &conn,
+            &db::ItemPayload {
+                title: "GitHub".into(),
+                account: Some("dev@corp.io".into()),
+                password: db::SecretField::Set("pw-existing".into()),
+                totp_secret: db::SecretField::Set("JBSWY3DPEHPK3PXP".into()),
+                label_id: Some(local_label_id.clone()),
+            },
+            &imk,
+        )
+        .unwrap();
+
+        // Import backup from Device A containing:
+        // - a "work" label with a DIFFERENT UUID (should merge into local_label_id!)
+        // - duplicate GitHub item (same TOTP secret -> should be skipped!)
+        // - new AWS item linked to Device A's "work" label (should remap to local_label_id!)
+        let backup_json = br##"{
+            "version": 2,
+            "exportedAt": 1720000000000,
+            "labels": [
+                { "id": "device-a-work-uuid", "name": "work", "color": "#3b82f6", "created_at": 1720000000000 }
+            ],
+            "items": [
+                {
+                    "id": "a-1",
+                    "title": "GitHub",
+                    "account": "dev@corp.io",
+                    "passwordPlaintext": "pw-existing",
+                    "totpSecretPlaintext": "otpauth://totp/GitHub:dev@corp.io?secret=JBSWY3DPEHPK3PXP",
+                    "labelId": "device-a-work-uuid"
+                },
+                {
+                    "id": "a-2",
+                    "title": "AWS Console",
+                    "account": "root@corp.io",
+                    "passwordPlaintext": "aws-pass",
+                    "totpSecretPlaintext": null,
+                    "labelId": "device-a-work-uuid"
+                }
+            ]
+        }"##;
+        let encrypted = crypto::encrypt_export(backup_json, "sync-pass-999").unwrap();
+
+        let first_pass =
+            import_magpie_bytes_into_conn(&mut conn, &imk, &encrypted, "sync-pass-999", true)
+                .unwrap();
+        assert_eq!(first_pass.imported, 1);
+        assert_eq!(first_pass.skipped_duplicates, 1);
+
+        // Re-importing the exact same backup must skip everything (0 duplicates created)
+        let second_pass =
+            import_magpie_bytes_into_conn(&mut conn, &imk, &encrypted, "sync-pass-999", true)
+                .unwrap();
+        assert_eq!(second_pass.imported, 0);
+        assert_eq!(second_pass.skipped_duplicates, 2);
+
+        // Labels must NOT be duplicated, and AWS Console must point to local_label_id
+        let labels = db::get_all_labels(&conn).unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].id, local_label_id);
+
+        let items = db::get_all_items(&conn).unwrap();
+        assert_eq!(items.len(), 2);
+        let aws = items.iter().find(|i| i.title == "AWS Console").unwrap();
+        assert_eq!(aws.label_id.as_deref(), Some(local_label_id.as_str()));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

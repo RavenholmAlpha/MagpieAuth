@@ -27,6 +27,10 @@ export async function setScreenSecurity(enabled: boolean): Promise<boolean> {
   return invoke<boolean>("set_screen_security", { enabled });
 }
 
+export async function moveToBackground(): Promise<void> {
+  return invoke<void>("move_to_background");
+}
+
 // ============================================================
 // Vault CRUD
 // ============================================================
@@ -161,6 +165,10 @@ export async function hasPatternLock(): Promise<boolean> {
   return invoke<boolean>("has_pattern_lock");
 }
 
+export async function hasExistingVault(): Promise<boolean> {
+  return invoke<boolean>("has_existing_vault");
+}
+
 export async function toggleWindowVisibility(): Promise<void> {
   return invoke<void>("toggle_window_visibility");
 }
@@ -202,16 +210,26 @@ export async function exportVaultBytes(password: string): Promise<number[]> {
 
 export async function importVault(
   filePath: string,
-  password: string
-): Promise<number> {
-  return invoke<number>("import_vault", { filePath, password });
+  password: string,
+  skipDuplicates = true
+): Promise<ImportSummary> {
+  return invoke<ImportSummary>("import_vault", {
+    filePath,
+    password,
+    skipDuplicates,
+  });
 }
 
 export async function importVaultBytes(
   fileBytes: number[],
-  password: string
-): Promise<number> {
-  return invoke<number>("import_vault_bytes", { fileBytes, password });
+  password: string,
+  skipDuplicates = true
+): Promise<ImportSummary> {
+  return invoke<ImportSummary>("import_vault_bytes", {
+    fileBytes,
+    password,
+    skipDuplicates,
+  });
 }
 
 export async function exportOtpUris(filePath: string): Promise<number> {

@@ -3,7 +3,6 @@ import { motion } from "framer-motion";
 import { Fingerprint, Grid, ShieldCheck, AlertCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { checkSystemAuthAvailable, verifySystemAuth } from "../lib/tauri-api";
-import { useTheme } from "../hooks/useTheme";
 import { usePlatform } from "../hooks/usePlatform";
 import { PatternSetupDialog } from "./PatternSetupDialog";
 import type { AuthMethod } from "../App";
@@ -14,7 +13,6 @@ interface SetupWizardProps {
 
 export function SetupWizard({ onComplete }: SetupWizardProps) {
   const { t } = useTranslation();
-  const { actualTheme } = useTheme();
   const platform = usePlatform();
   const [systemAuthAvailable, setSystemAuthAvailable] = useState<boolean | null>(null);
   const [showPatternSetup, setShowPatternSetup] = useState(false);
@@ -79,9 +77,9 @@ export function SetupWizard({ onComplete }: SetupWizardProps) {
           >
             <div className="w-20 h-20 rounded-2xl glass-strong flex items-center justify-center mb-5 shadow-xl relative overflow-hidden">
               <img
-                src={actualTheme === "dark" ? "/MPAW.png" : "/MPA.png"}
+                src="/logo-mark.svg"
                 alt="MagpieAuth Logo"
-                className="w-14 h-14 object-contain relative z-10"
+                className="w-15 h-15 object-contain relative z-10 drop-shadow-sm"
               />
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-primary mb-2">

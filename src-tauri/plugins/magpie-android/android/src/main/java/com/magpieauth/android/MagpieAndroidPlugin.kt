@@ -7,6 +7,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.view.WindowManager
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -55,12 +57,43 @@ class MagpieAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         private const val GCM_TAG_BITS = 128
     }
 
+    private var webView: WebView? = null
+    private var backCallbackRegistered: Boolean = false
+
     override fun load(webView: WebView) {
         super.load(webView)
+        this.webView = webView
         // Enable FLAG_SECURE by default to protect OTP codes and passwords from screenshots
         // and recent-apps task switcher thumbnails. Users can toggle this in Settings.
         activity.runOnUiThread {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+
+            // Intercept Android back button / edge swipe-back gesture above Tauri's default AppPlugin
+            // so the React app can close drawers/modals/scanner gracefully instead of exiting immediately.
+            if (!backCallbackRegistered) {
+                val appCompat = activity as? AppCompatActivity
+                if (appCompat != null) {
+                    backCallbackRegistered = true
+                    appCompat.onBackPressedDispatcher.addCallback(
+                        appCompat,
+                        object : OnBackPressedCallback(true) {
+                            override fun handleOnBackPressed() {
+                                val wv = this@MagpieAndroidPlugin.webView
+                                if (wv != null) {
+                                    wv.post {
+                                        wv.evaluateJavascript(
+                                            "window.dispatchEvent(new CustomEvent('magpie-android-back'));",
+                                            null
+                                        )
+                                    }
+                                } else {
+                                    activity.moveTaskToBack(true)
+                                }
+                            }
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -254,6 +287,16 @@ class MagpieAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             }
             val ret = JSObject()
             ret.put("enabled", args.enabled)
+            invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun moveToBackground(invoke: Invoke) {
+        activity.runOnUiThread {
+            activity.moveTaskToBack(true)
+            val ret = JSObject()
+            ret.put("moved", true)
             invoke.resolve(ret)
         }
     }

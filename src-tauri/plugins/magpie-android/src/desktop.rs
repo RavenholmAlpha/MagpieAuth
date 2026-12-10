@@ -35,4 +35,8 @@ impl<R: Runtime> MagpieAndroid<R> {
     pub fn set_screen_security(&self, _req: ScreenSecurityRequest) -> Result<(), String> {
         Ok(())
     }
+
+    pub fn move_to_background(&self) -> Result<(), String> {
+        Ok(())
+    }
 }

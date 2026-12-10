@@ -180,6 +180,8 @@ jobs:
         shell: bash
         run: |
           npx tauri android init --ci --skip-targets-install
+          # Sync custom adaptive & mipmap launcher icons into the freshly initialized Android project
+          cp -rf src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
           # Ensure generated app module matches compileSdk 36 required by Tauri Android plugins
           GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
           if [ -f "$GRADLE_FILE" ]; then

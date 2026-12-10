@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Camera, Image as ImageIcon, ClipboardPaste, Upload, Settings as SettingsIcon } from "lucide-react";
+import { X, ChevronLeft, Camera, Image as ImageIcon, ClipboardPaste, Upload, Settings as SettingsIcon } from "lucide-react";
 import { Html5Qrcode } from "html5-qrcode";
 import { useTranslation } from "react-i18next";
 import { usePlatform } from "../hooks/usePlatform";
+import { useAndroidBack, BACK_PRIORITY } from "../hooks/useAndroidBack";
 
 interface QrScannerDialogProps {
   isOpen: boolean;
@@ -87,6 +88,15 @@ export function QrScannerDialog({
     await stopNativeScanner();
     onCloseRef.current();
   }, [stopNativeScanner]);
+
+  // Android back gesture / back button closes native camera scanner cleanly
+  useAndroidBack(
+    isOpen,
+    () => {
+      void handleClose();
+    },
+    BACK_PRIORITY.QR_SCANNER
+  );
 
   // Close QrScannerDialog on Escape without bubbling to AddEditDialog underneath
   useEffect(() => {
@@ -325,18 +335,18 @@ export function QrScannerDialog({
       <div className="fixed inset-0 z-[200] flex flex-col justify-between bg-transparent pt-safe pb-safe">
         <div id={fileContainerId} className="hidden" />
         {/* Top bar */}
-        <div className="flex items-center justify-between px-5 py-4 bg-black/55 backdrop-blur-sm">
-          <span className="text-sm font-semibold text-white">
-            {t("qrScanner.title")}
-          </span>
+        <div className="relative flex items-center justify-center px-5 py-4 bg-black/55 backdrop-blur-sm">
           <button
             type="button"
             onClick={() => void handleClose()}
-            className="w-10 h-10 rounded-full bg-white/15 text-white flex items-center justify-center active:scale-95"
-            aria-label="Close scanner"
+            className="absolute left-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/15 text-white flex items-center justify-center active:scale-95"
+            aria-label={t("common.back")}
           >
-            <X className="w-5 h-5" />
+            <ChevronLeft className="w-5 h-5" />
           </button>
+          <span className="text-sm font-semibold text-white">
+            {t("qrScanner.title")}
+          </span>
         </div>
 
         {/* Center transparent viewfinder cutout */}

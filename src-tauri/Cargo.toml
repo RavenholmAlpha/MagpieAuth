@@ -1,6 +1,6 @@
 [package]
 name = "magpieauth"
-version = "1.4.0"
+version = "1.4.1"
 description = "MagpieAuth - Lightweight Local Password & 2FA Manager"
 authors = ["you"]
 edition = "2021"

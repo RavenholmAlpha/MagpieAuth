@@ -1,8 +1,9 @@
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Download, Upload, Info, Shield, Clock, Globe, Sun, Moon, Monitor, Tag, ClipboardCheck, EyeOff } from "lucide-react";
+import { X, ChevronLeft, Download, Upload, Shield, Clock, Globe, Sun, Moon, Monitor, Tag, ClipboardCheck, EyeOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useTheme } from "../hooks/useTheme";
 import { usePlatform } from "../hooks/usePlatform";
+import { useAndroidBack, BACK_PRIORITY } from "../hooks/useAndroidBack";
 import type { LockMode } from "../App";
 
 interface SettingsPanelProps {
@@ -59,6 +60,8 @@ export function SettingsPanel({
   const { theme, setTheme } = useTheme();
   const platform = usePlatform();
 
+  useAndroidBack(isOpen, onClose, BACK_PRIORITY.SETTINGS);
+
   const handleLanguageChange = (lang: string) => {
     i18n.changeLanguage(lang);
     localStorage.setItem("magpie_language", lang);
@@ -90,19 +93,31 @@ export function SettingsPanel({
             {/* Header */}
             <div className="relative flex items-center justify-center px-6 pt-5 pb-4 border-b border-border-subtle shrink-0">
               <div className="absolute top-2 left-1/2 -translate-x-1/2 w-10 h-1.5 rounded-full bg-primary/15" />
+              {platform.isMobile && (
+                <button
+                  onClick={onClose}
+                  className="absolute left-5 top-1/2 -translate-y-1/2 mt-1 w-9 h-9 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] active:scale-95 transition-all duration-200 cursor-pointer shrink-0"
+                  title={t("common.back")}
+                  aria-label={t("common.back")}
+                >
+                  <ChevronLeft className="w-5 h-5 text-primary" strokeWidth={2} />
+                </button>
+              )}
               <h2 className="text-[17px] font-semibold text-primary mt-1">{t("settings.title")}</h2>
-              <button
-                onClick={onClose}
-                className="absolute right-6 top-1/2 -translate-y-1/2 mt-1 w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0"
-                title="Close settings"
-                aria-label="Close settings"
-              >
-                <X className="w-4 h-4 text-muted" strokeWidth={2} />
-              </button>
+              {!platform.isMobile && (
+                <button
+                  onClick={onClose}
+                  className="absolute right-6 top-1/2 -translate-y-1/2 mt-1 w-8 h-8 rounded-full flex items-center justify-center bg-black/5 dark:bg-white/[0.06] hover:bg-black/10 dark:hover:bg-white/[0.12] transition-colors duration-200 cursor-pointer shrink-0"
+                  title="Close settings"
+                  aria-label="Close settings"
+                >
+                  <X className="w-4 h-4 text-muted" strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             {/* Content */}
-            <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
+            <div className="flex-1 overflow-y-auto px-6 py-6 pb-safe space-y-6">
               {/* Language */}
               <section>
                 <h3 className="text-[11px] font-semibold text-primary/70 uppercase tracking-[0.1em] ml-1 mb-3">
@@ -512,8 +527,8 @@ export function SettingsPanel({
                 </h3>
                 <div className="rounded-2xl glass-surface border border-border-subtle shadow-inner p-4">
                   <div className="flex items-center gap-2 mb-2">
-                    <Info className="w-4 h-4 text-muted" strokeWidth={1.5} />
-                    <span className="text-xs font-medium text-primary">{t("app.title")} v1.4.0</span>
+                    <img src="/logo-icon.svg" alt="MagpieAuth" className="w-5 h-5 rounded-md object-contain" />
+                    <span className="text-xs font-medium text-primary">{t("app.title")} v1.4.1</span>
                   </div>
                   <p className="text-[11px] text-muted leading-relaxed">
                     {t("settings.aboutDesc")}

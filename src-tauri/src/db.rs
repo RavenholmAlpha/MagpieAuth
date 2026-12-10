@@ -15,6 +15,7 @@ pub struct Label {
     pub id: String,
     pub name: String,
     pub color: String,
+    #[serde(default)]
     pub created_at: i64,
 }
 

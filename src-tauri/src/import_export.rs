@@ -66,29 +66,31 @@ pub fn parse_external_import_content(
         }
     }
 
-    // 2. URI list (otpauth://, steam://, otpauth-migration://)
+    // 2. Known CSV header detection BEFORE URI scan (Android SAF content:// URIs often omit .csv,
+    //    and Bitwarden/KeePassXC CSV rows can contain otpauth:// lines inside multiline notes)
+    let is_csv_hint = file_hint
+        .map(|h| h.to_ascii_lowercase().ends_with(".csv"))
+        .unwrap_or(false);
+
+    if is_csv_hint || looks_like_known_csv_header(cleaned) {
+        return parse_csv_export(cleaned);
+    }
+
+    // 3. URI list (otpauth://, steam://, otpauth-migration://)
     let has_uri_lines = cleaned.lines().any(|line| {
         let l = line.trim().to_ascii_lowercase();
         l.starts_with("otpauth://")
             || l.starts_with("steam://")
             || l.starts_with("otpauth-migration://")
     });
-    let is_csv_hint = file_hint
-        .map(|h| h.to_ascii_lowercase().ends_with(".csv"))
-        .unwrap_or(false);
 
-    if has_uri_lines && !is_csv_hint {
-        return parse_uri_list(cleaned);
-    }
-
-    // 3. CSV formats (Bitwarden, KeePassXC, 1Password, generic CSV)
-    if is_csv_hint || looks_like_csv(cleaned) {
-        return parse_csv_export(cleaned);
-    }
-
-    // Fallback to URI list if lines look like URIs
     if has_uri_lines {
         return parse_uri_list(cleaned);
+    }
+
+    // 4. Generic CSV fallback
+    if looks_like_csv(cleaned) {
+        return parse_csv_export(cleaned);
     }
 
     Err(
@@ -836,6 +838,49 @@ fn looks_like_csv(content: &str) -> bool {
     comma_count >= 1
 }
 
+/// Detect known password-manager / authenticator CSV headers even when file_hint has no .csv suffix
+/// (common on Android SAF content:// URIs) and even if notes contain otpauth:// lines.
+fn looks_like_known_csv_header(content: &str) -> bool {
+    let first_line = content.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() || !first_line.contains(',') {
+        return false;
+    }
+    let lower = first_line.to_ascii_lowercase();
+    if lower.starts_with("otpauth://")
+        || lower.starts_with("steam://")
+        || lower.starts_with("otpauth-migration://")
+    {
+        return false;
+    }
+
+    let cols: Vec<String> = first_line
+        .split(',')
+        .map(|c| c.trim().trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let known = [
+        "login_username",
+        "login_password",
+        "login_totp",
+        "username",
+        "password",
+        "totp",
+        "secret",
+        "otp",
+        "otpauth",
+        "title",
+        "name",
+        "account",
+        "issuer",
+        "folder",
+        "group",
+        "url",
+        "notes",
+        "type",
+    ];
+    let matched = cols.iter().filter(|c| known.contains(&c.as_str())).count();
+    matched >= 2
+}
+
 fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
@@ -1233,5 +1278,22 @@ mod tests {
         assert_eq!(cfg.algorithm, OtpAlgorithm::SHA512);
         assert_eq!(cfg.digits, 7);
         assert_eq!(cfg.period, 45);
+    }
+
+    #[test]
+    fn test_parse_bitwarden_csv_without_extension_and_multiline_uri_note() {
+        let bw_csv = "folder,name,notes,login_username,login_password,login_totp\nWork,CorpSSO,\"backup link:\notpauth://totp/Other:x?secret=JBSWY3DPEHPK3PXP\",alice@corp.io,MyStrongPass!,JBSWY3DPEHPK3PXP\n";
+        // Simulate Android SAF content:// URI without a .csv suffix
+        let batch = parse_external_import_content(
+            bw_csv,
+            Some("content://com.android.providers.downloads.documents/document/msf%3A1042"),
+        )
+        .unwrap();
+        assert!(batch.format.contains("CSV"));
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].title, "CorpSSO");
+        assert_eq!(batch.entries[0].password.as_deref(), Some("MyStrongPass!"));
+        assert_eq!(batch.entries[0].label_name.as_deref(), Some("Work"));
+        assert!(batch.entries[0].otp_uri.is_some());
     }
 }
