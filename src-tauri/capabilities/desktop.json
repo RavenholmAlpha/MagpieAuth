@@ -6,6 +6,7 @@
   "platforms": ["windows", "macOS", "linux"],
   "permissions": [
     "core:window:default",
+    "core:window:allow-start-dragging",
     "core:tray:default",
     "global-shortcut:default"
   ]
