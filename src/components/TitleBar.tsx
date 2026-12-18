@@ -14,8 +14,8 @@ export function TitleBar() {
   if (platform.os === "macos") {
     return (
       <div
-        data-tauri-drag-region
-        className="h-8 w-full flex items-center justify-center px-20 shrink-0 glass-surface border-b border-border-subtle backdrop-blur-md relative z-[120] select-none cursor-default"
+        data-tauri-drag-region="deep"
+        className="macos-drag-region h-8 w-full flex items-center justify-center px-20 shrink-0 glass-surface border-b border-border-subtle backdrop-blur-md relative z-[120] select-none cursor-default"
       >
         <div className="w-10 h-1 rounded-full bg-primary/15 pointer-events-none" />
       </div>

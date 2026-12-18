@@ -243,13 +243,24 @@ textarea:focus {
 /* ============================================================
    Tauri V2 Frameless Window System Drags
    ============================================================ */
-[data-tauri-drag-region] {
+[data-tauri-drag-region]:not([data-tauri-drag-region="false"]) {
   -webkit-app-region: drag;
+  app-region: drag;
   user-select: none;
 }
 
-[data-tauri-drag-region] * {
+[data-tauri-drag-region]:not([data-tauri-drag-region="false"]) * {
   -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+/* WKWebView treats -webkit-app-region: drag as a native hit and never
+   delivers mousedown to Tauri's startDragging handler. The macOS overlay
+   title bar uses that handler, so opt it out of the CSS drag region. */
+.macos-drag-region,
+.macos-drag-region * {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 /* ============================================================
